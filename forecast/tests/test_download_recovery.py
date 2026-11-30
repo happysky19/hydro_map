@@ -52,6 +52,39 @@ def test_ifs_retries_a_start_with_only_one_finalized_member(monkeypatch, tmp_pat
     assert b'incomplete' not in (folder / 'ifs_c00.grib2').read_bytes()
 
 
+def test_ifs_takes_the_control_from_the_oper_files_since_50r1(monkeypatch, tmp_path, capsys):
+    reach = 18
+
+    def fetch(address, first=None, last=None):
+        stream = 'oper' if '/oper/' in address else 'enfo'
+        step = int(address.split('-')[-3].removesuffix('h'))
+        if stream == 'oper' and step > reach:
+            raise FileNotFoundError(address)
+        entries, data = [], b''
+        for kind, number in [('fc', None)] if stream == 'oper' else [('pf', 1), ('pf', 2)]:
+            for param in ['msl', '2t', '2d', '10u', '10v'] + (['tp', 'ssrd'] if step == 24 else []):
+                message = f'GRIB{stream}{number}:{param}:{step};'.encode()
+                entry = dict(param=param, type=kind, _offset=len(data), _length=len(message))
+                entries.append(entry | ({'number': str(number)} if number else {}))
+                data += message
+        if address.endswith('.index'):
+            return '\n'.join(json.dumps(item) for item in entries).encode()
+        return data[first:last + 1]
+
+    monkeypatch.setattr(ifs, 'fetch', fetch)
+    folder = tmp_path / '2026111500'
+    ifs.run([date(2026, 11, 15)], tmp_path, ['c00', 'p01'], hours=24, workers=2)
+    assert 'the control (oper) has no step 24 yet' in capsys.readouterr().out
+    assert not list(folder.glob('ifs_*'))
+    reach = 24
+    ifs.run([date(2026, 11, 15)], tmp_path, ['c00', 'p01'], hours=24, workers=2)
+    control, member = (folder / 'ifs_c00.grib2').read_bytes(), (folder / 'ifs_p01.grib2').read_bytes()
+    assert control.count(b'GRIBoperNone:') == 4 * 5 + 2 and b'enfo' not in control and b'msl' not in control
+    assert member.count(b'GRIBenfo1:') == 4 * 5 + 2 and b'oper' not in member
+    assert json.loads((folder / 'download.json').read_text())['members'] == ['c00', 'p01']
+    assert not (folder / 'ifs_p02.grib2').exists()
+
+
 def test_ifs_refuses_a_start_without_any_requested_member(monkeypatch, tmp_path):
     monkeypatch.setattr(ifs, 'fetch', lambda *args: b'')
     with pytest.raises(ValueError, match='no requested members'):

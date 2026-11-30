@@ -12,9 +12,14 @@ and precipitation and downward shortwave, accumulated from the start, at every
 24 h. Only their messages are fetched, about 145 MB a member and 7 GB a start
 of 51, into ARCHIVE/YYYYMMDD00/ifs_c00.grib2 (control) and ifs_p01.grib2 to
 ifs_p50.grib2; --members N takes the control and the first N - 1 members. These
-fields are in the files from June 2024 (precipitation and wind earlier), with
-the control until late 2026, when some days lack it; a member missing from a
-start is reported and the start keeps the others.
+fields are in the files from June 2024 (precipitation and wind earlier). A
+member missing from a start is reported and the start keeps the others.
+
+Since IFS Cycle 50r1 (from the run of 13 May 2026) the ensemble files hold
+only the 50 members. The control is now the same run as the high-resolution
+forecast and is published as that forecast (stream oper, type fc), with the
+same steps and fields. It is taken from there whenever a start's ensemble files
+have no control, and such a start waits until those files reach the last step.
 
 The source is Google's copy of the open data (SOURCE), which keeps every day
 from mid 2023 and serves many requests quickly; --source takes another with the
@@ -44,8 +49,10 @@ HOURS = 360
 STEP = 6
 
 
-def url(day, step):
-    return f'{SOURCE}/{day:%Y%m%d}/00z/ifs/0p25/enfo/{day:%Y%m%d}000000-{step}h-enfo-ef'
+def url(day, step, stream='enfo'):
+    """The ensemble's file of a step (stream enfo), or the control's since 50r1 (stream oper), without extension."""
+    kind = {'enfo': 'ef', 'oper': 'fc'}[stream]
+    return f'{SOURCE}/{day:%Y%m%d}/00z/ifs/0p25/{stream}/{day:%Y%m%d}000000-{step}h-{stream}-{kind}'
 
 
 def members(count):
@@ -58,15 +65,16 @@ def params(step):
 
 
 def wanted(index, step, names):
-    """[(offset, length, member)] of the wanted messages in a step's JSON index, for the members in names."""
+    """[(offset, length, member)] of the wanted messages in a step's JSON index, for the members in names.
+    The control is type cf in an ensemble file and type fc in the oper file."""
     found = []
     for line in index.splitlines():
         if not line.strip():
             continue
         entry = json.loads(line)
-        if entry['param'] not in params(step) or entry.get('type') not in ('cf', 'pf'):
+        if entry['param'] not in params(step) or entry.get('type') not in ('cf', 'fc', 'pf'):
             continue
-        member = 'c00' if entry['type'] == 'cf' else f'p{int(entry["number"]):02d}'
+        member = f'p{int(entry["number"]):02d}' if entry['type'] == 'pf' else 'c00'
         if member in names:
             found.append((int(entry['_offset']), int(entry['_length']), member))
     return found
@@ -117,13 +125,26 @@ def step_messages(address, found, workers):
 
 def download_start(day, folder, names, hours=HOURS, workers=16):
     """ARCHIVE/YYYYMMDD00/ifs_MEMBER.grib2 for the members in names; returns (members, bytes written)."""
-    present = None
+    present = oper = None
     streams, size = {}, 0
     try:
         for step in range(0, hours + 1, STEP):
             address = url(day, step)
             found = wanted(fetch(address + '.index').decode(), step, names)
-            address += '.grib2'
+            parts = [(address + '.grib2', found)]
+            if oper is None:
+                # Since 50r1 the control is not in the ensemble files but in the oper ones.
+                oper = 'c00' in names and all(member != 'c00' for _, _, member in found)
+                if oper:
+                    try:
+                        fetch(url(day, hours, 'oper') + '.index')
+                    except FileNotFoundError:
+                        raise ValueError(f'the control (oper) has no step {hours} yet') from None
+            if oper:
+                address = url(day, step, 'oper')
+                control = wanted(fetch(address + '.index').decode(), step, ['c00'])
+                parts.append((address + '.grib2', control))
+                found = found + control
             have = check(found, step, names)
             if present is None:
                 if not have:
@@ -132,9 +153,10 @@ def download_start(day, folder, names, hours=HOURS, workers=16):
                 streams = {member: (folder / f'ifs_{member}.part').open('wb') for member in present}
             elif have != present:
                 raise ValueError(f'step {step}: members {sorted(set(present) ^ set(have))} come and go')
-            for member, data in step_messages(address, found, workers).items():
-                streams[member].write(data)
-                size += len(data)
+            for address, part in parts:
+                for member, data in step_messages(address, part, workers).items():
+                    streams[member].write(data)
+                    size += len(data)
     finally:
         for stream in streams.values():
             stream.close()

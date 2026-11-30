@@ -167,6 +167,9 @@ def test_ifs_index_picks_the_wanted_members_and_fields():
     with pytest.raises(ValueError, match='p02 lack fields'):
         ifs.check(ifs.wanted(index, 24, ifs.members(3)), 24, ifs.members(3))
     assert ifs.url(date(2026, 11, 15), 24).endswith('/20261115/00z/ifs/0p25/enfo/20261115000000-24h-enfo-ef')
+    assert ifs.url(date(2026, 11, 15), 24, 'oper').endswith('/20261115/00z/ifs/0p25/oper/20261115000000-24h-oper-fc')
+    oper = '\n'.join(entry(param, 'fc', None, 10 * i) for i, param in enumerate(['2t', '2d', '10u', '10v', 'tp', 'ssrd']))
+    assert ifs.check(ifs.wanted(oper, 24, ['c00']), 24, ['c00']) == ['c00']
 
 
 def test_s2s_requests_and_seas5_months():
