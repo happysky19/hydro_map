@@ -11,7 +11,8 @@ runs (scripts/daily_extended.sbatch picks them):
 - gefs: GEFS of the day before, which reaches 35 days a day after its start;
 - cfs: CFSv2, the four runs of each of the last days, a lagged ensemble to
   about six months;
-- seas5: SEAS5 of the latest month released, 51 members to six months.
+- seas5: SEAS5 of the latest month released, 51 members to 215 days from its
+  first, so to day 179 or more from the date.
 
 Each --table is one run's adjusted table (adjust apply with the system's
 mapping). The table of the day has init_time, system, member, lead_day (from

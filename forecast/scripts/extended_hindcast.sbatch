@@ -13,7 +13,7 @@
 # after a failure or the time limit. The downloads keep MEMBERS members (default 11):
 #   ec46    the reforecasts of the 1st and 17th of each month of EC46_YEAR (default 2026, to October), over
 #           the 20 years before it: about 400 starts, 46 days
-#   seas5   the starts of each month from SEAS5_FIRST to SEAS5_LAST (default 2006-01 to 2025-12), 184 days
+#   seas5   the starts of each month from SEAS5_FIRST to SEAS5_LAST (default 2006-01 to 2025-12), 215 days
 # Each mapping is fitted with the lead groups of adjust.EXTENDED_GROUPS, every year mapped with a fit on the
 # others as for the daily systems, into OUT/SYSTEM_adjusted with check.csv and mapping.parquet; a system whose
 # mapping is there is skipped. SYSTEMS (default "ec46 gefs35 cfs seas5") limits the job to some of them.

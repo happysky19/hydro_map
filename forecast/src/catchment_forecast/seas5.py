@@ -1,16 +1,19 @@
 """Download ECMWF's seasonal forecasts (SEAS5) from the Copernicus Climate Data Store.
 
     python -m catchment_forecast.seas5 --first 2026-11 --last 2026-11 --archive ARCHIVE \\
-        [--geojson CATCHMENTS --output OUTPUT [--delete]] [--members 51] [--hours 4416]
+        [--geojson CATCHMENTS --output OUTPUT [--delete]] [--members 51] [--hours 5160]
 
 SEAS5 starts on the first of each month, 51 members to seven months (25 in the
 reforecasts of 1993-2016), on a 1 degree grid; the Data Store releases a start
 on the 6th of its month at 12 UTC. Each start is one request for VARIABLES, every
-6 h to --hours (default 4416, 184 days), cut to the catchment area. Its messages
-are sorted into ARCHIVE/YYYYMM0100/seas5_c00.grib (control) and seas5_p001.grib
-through seas5_p050.grib; --members N keeps numbers below N, which is enough for fitting
-a mapping and keeps the hindcast small. The key is read from ~/.cdsapirc, and the
-licence of the dataset must have been accepted on the Data Store. With --geojson
+6 h to --hours (default 5160, the whole 215 days), cut to the catchment area. The
+Data Store counts variables times steps against a limit of 10,000 a request: the
+11 variables to 5160 h come to 9,460, so a 12th variable would not fit. Its
+messages are sorted into ARCHIVE/YYYYMM0100/seas5_c00.grib (control) and
+seas5_p001.grib through seas5_p050.grib; --members N keeps numbers below N, which
+is enough for fitting a mapping and keeps the hindcast small. The key is read
+from ~/.cdsapirc, and the licence of the dataset must have been accepted on the
+Data Store. With --geojson
 and --output each start is aggregated into OUTPUT/seas5, and --delete then
 removes its GRIB files. A start whose request fails is skipped and the command
 ends with status 1; a rerun takes it up.
@@ -30,7 +33,7 @@ from .tigge import client, retrieve, say
 URL = 'https://cds.climate.copernicus.eu/api'
 DATASET = 'seasonal-original-single-levels'
 SYSTEM = '51'
-HOURS = 4416
+HOURS = 5160
 VARIABLES = ('2m_temperature', '2m_dewpoint_temperature', '10m_u_component_of_wind', '10m_v_component_of_wind',
              'total_precipitation', 'surface_solar_radiation_downwards', 'surface_net_solar_radiation',
              'surface_net_thermal_radiation', 'maximum_2m_temperature_in_the_last_24_hours',
