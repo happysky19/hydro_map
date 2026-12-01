@@ -20,6 +20,7 @@ member and catchment, and nothing depends on how many members a system has.
 | `s2s` | Download ECMWF's extended range (EC46) and its reforecasts from the S2S archive on the ECMWF Data Store |
 | `seas5` | Download SEAS5 starts from the Copernicus Climate Data Store |
 | `extended` | The extended-range and seasonal table of a day from the latest run of each system |
+| `analog` | Five forecasts of a day to day 180: a daily system's members, then the history's years shifted by the extended-range and seasonal systems, with the shrinkage fitted on their hindcasts |
 
 ## Aggregate a hindcast archive
 
