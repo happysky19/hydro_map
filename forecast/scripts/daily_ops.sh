@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The daily run: the history table to six days before today, the forecast product of today's 00 UTC runs, then the
 # extended-range and seasonal table of today (daily_extended.sbatch), when the hindcast has its mappings, and the
-# five forecasts to day 180 (catchment_forecast.analog), when the analog fit is there.
+# forecasts F1 to F7 to day 180 (catchment_forecast.analog), when the analog fit is there.
 #
 #   sbatch [-A ACCOUNT -p PARTITION] forecast/scripts/daily_ops.sh CONFIG
 #
@@ -17,8 +17,11 @@
 #   OPS               the operational folder; the product is OPS/product/YYYYMMDD00.parquet
 #   GEFS_MEMBERS, GEFS_HOURS, GEFS_SOURCE, IFS_MEMBERS, IFS_SOURCE, CFS_DAYS   optional, see daily_product.sbatch
 #                     and daily_extended.sbatch
-#   ANALOG_FIT        optional, the fit of analog fit (default HINDCAST/analog_fit.csv); the five forecasts go to
+#   ANALOG_FIT        optional, the fit of analog fit (default HINDCAST/analog_fit.csv); the forecasts go to
 #                     OPS/analog/YYYYMMDD.parquet
+#   SFS_DIR           optional, the SFS tables (default OPS/sfs); once it has reforecasts (sfs.sbatch), F6 and F7
+#                     are shifted by SFS with sfs_fit.csv beside ANALOG_FIT, and after the forecasts each run
+#                     fetches the SFS runs and reforecasts out by then and refits sfs_fit.csv when one is new
 # Run it once the runs are in (GEFS to day 16 about 06:30 UTC, AIFS about 06:50 UTC). A later run finds the
 # history up to date and remakes the product with what has arrived since; a run while another is going stops.
 # The runs of the day are aggregated even when the history update fails, since the AIFS runs leave their archive
@@ -98,11 +101,31 @@ for system in ec46 gefs35 cfs seas5; do
     fi
 done
 fit=${ANALOG_FIT:-$HINDCAST/analog_fit.csv}
+sfs=${SFS_DIR:-$OPS/sfs}
+sfs_fit=$(dirname "$fit")/sfs_fit.csv
+fits=("$fit") extra=()
+if [[ -d $sfs/reforecast ]]; then
+    [[ -f $sfs_fit ]] && fits+=("$sfs_fit")
+    extra=(--sfs "$sfs")
+fi
 if [[ -f $fit && -f $product ]]; then
-    stamp "five forecasts of ${today}"
+    stamp "forecasts F1 to F7 of ${today}"
     PYTHONPATH=$REPO/forecast/src:$REPO/history/src "$PYTHON" -m catchment_forecast.analog make --date "$today" \
-        --product "$product" --extended "$OPS/extended/${today//-/}.parquet" --history "$HISTORY" --fit "$fit" \
-        --output "$OPS/analog/${today//-/}.parquet" || echo "five forecasts: not made"
+        --product "$product" --extended "$OPS/extended/${today//-/}.parquet" --history "$HISTORY" \
+        --fit "${fits[@]}" ${extra[@]+"${extra[@]}"} --output "$OPS/analog/${today//-/}.parquet" \
+        || echo "forecasts F1 to F7: not made"
+fi
+# After the forecasts, so that a download does not hold them up: the SFS runs and reforecasts out by today (the
+# next month's as soon as it is out, before it is used), and the SFS fit again when a reforecast is newer.
+if [[ -d $sfs/reforecast ]]; then
+    stamp "SFS runs and reforecasts out by ${today}"
+    PYTHONPATH=$REPO/forecast/src:$REPO/history/src "$PYTHON" -m catchment_forecast.sfs latest --date "$today" \
+        --geojson "${HISTORY%.*}_catchments.geojson" --output "$sfs" || echo "SFS: no run with its reforecast"
+    if [[ ! -f $sfs_fit || -n $(find "$sfs/reforecast" -name '*.parquet' -newer "$sfs_fit" -print -quit) ]]; then
+        stamp "SFS fit"
+        PYTHONPATH=$REPO/forecast/src:$REPO/history/src "$PYTHON" -m catchment_forecast.analog fit \
+            --history "$HISTORY" --systems sfs --sfs "$sfs" --output "$sfs_fit" || echo "SFS fit: not made"
+    fi
 fi
 if (( ${#problems[@]} )); then
     message=$(printf '%s; ' "${problems[@]}")

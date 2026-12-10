@@ -19,8 +19,9 @@ member and catchment, and nothing depends on how many members a system has.
 | `cfs` | Download CFSv2 runs (member 01, to six months) from NOAA's archive on AWS and aggregate each |
 | `s2s` | Download ECMWF's extended range (EC46) and its reforecasts from the S2S archive on the ECMWF Data Store |
 | `seas5` | Download SEAS5 starts from the Copernicus Climate Data Store |
+| `sfs` | Monthly means per catchment of NOAA's SFS Beta runs and their reforecasts from its open archive on AWS |
 | `extended` | The extended-range and seasonal table of a day from the latest run of each system |
-| `analog` | Five forecasts of a day to day 180: a daily system's members, then the history's years shifted by the extended-range and seasonal systems, with the shrinkage fitted on their hindcasts |
+| `analog` | Forecasts F1 to F7 of a day to day 180: a daily system's members, then the history's years shifted by the extended-range and seasonal systems, with the shrinkage fitted on their hindcasts |
 
 ## Aggregate a hindcast archive
 
@@ -270,7 +271,7 @@ day 46, then months), with the twelve columns of `extended.COLUMNS`:
 | `ec46` | ECMWF extended range, S2S archive (CC BY 4.0, open 48 h after the start) | D - 2 | 101 | 46 | reforecasts of 20 model dates of 2026 over 2006-2025, 11 members |
 | `gefs` | GEFS on AWS, `gefs --extended` | D - 1 (35 days only the next day) | 31 | 35 | AI hindcast starts of 2023-2025, 11 members |
 | `cfs` | CFSv2 time series on AWS | the four runs of each of the last 7 days | 28 | 183 | 00 UTC runs on the AI hindcast days from May 2023 |
-| `seas5` | SEAS5, Copernicus Climate Data Store | the latest month released before D at 00 UTC | 51 | 184 | starts of 2006-2025, 11 members |
+| `seas5` | SEAS5, Copernicus Climate Data Store | the latest month released before D at 00 UTC | 51 | 215 | starts of 2006-2025, 11 members |
 
 Each system brings its own fields for all twelve columns: tmax and tmin from its
 own extremes (6 h for CFSv2 and EC46, 24 h for SEAS5), net radiation from its
@@ -316,6 +317,33 @@ and their adjusted tables once before submitting the date array. Each date
 then writes its own product; avoid two jobs for the same date. Reserve a new
 product directory when adding IFS to an existing hindcast: existing hindcast
 products are skipped unless explicitly rebuilt with `complete run --overwrite`.
+
+## SFS Beta for F6 and F7
+
+F6 and F7 of `analog` are F4 and F5 with NOAA's SFS Beta, the prototype of the
+Seasonal Forecast System meant to follow CFSv2, in place of CFSv2 after the
+weekly part. Its open archive (`noaa-oar-sfsdev-pds` on AWS) has one run a
+month from the 1st, out about the 7th, with 31 members to 12 months, and the
+reforecast of the same start month and version (1991 on, 11 members) a few
+days before it; each version (beta1, beta2, ...) has its own folder and model
+climate. Daily values reach 47 days only, so `sfs` keeps the monthly means of
+2 m temperature and precipitation per catchment, and the analog shifts the
+years by the run's anomaly against the reforecast of the same version and
+start month instead of mapping it. A month's run is used from its 9th day.
+
+```bash
+sbatch --export=ALL -A ACCOUNT -p PARTITION forecast/scripts/sfs.sbatch CATCHMENTS OPS/sfs 2026-10 2026-11 2026-12
+python -m catchment_forecast.analog fit --history HISTORY --systems sfs --sfs OPS/sfs --output HINDCAST/sfs_fit.csv
+```
+
+`sfs.sbatch` fetches every reforecast of every version (about 5 GB each to
+download) and the runs of the months given; only the catchment means are kept.
+Once `OPS/sfs/reforecast` exists, `daily_ops.sh` passes the SFS tables and
+`sfs_fit.csv` (beside the analog fit) to `analog make`, and after the forecasts
+fetches each new run with its reforecast, the next month's as soon as it is
+out, and refits `sfs_fit.csv` when a reforecast is newer than it. A failure
+with SFS leaves F6 and F7 unshifted after the weekly part and the other
+forecasts as they are. Reading the Zarr chunks needs `numcodecs`.
 
 ## Download IFS ENS from TIGGE
 

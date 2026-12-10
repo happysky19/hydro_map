@@ -1,10 +1,14 @@
-"""Five forecasts of a day, each to day 180: a daily system's members for the first weeks, then the history's
-years shifted by what an extended-range and then a seasonal system say (analog).
+"""The forecasts F1 to F7 of a day, each to day 180: a daily system's members for the first weeks, then the
+history's years shifted by what an extended-range and then a seasonal system say (analog).
 
     python -m catchment_forecast.analog fit --history HISTORY --hindcast HINDCAST --output FIT.csv
+    python -m catchment_forecast.analog fit --history HISTORY --systems sfs --sfs SFS --output SFS_FIT.csv
     python -m catchment_forecast.analog make --date 2026-12-01 --product OPS/product/2026120100.parquet \\
-        --extended OPS/extended/20261201.parquet --history HISTORY --fit FIT.csv \\
+        --extended OPS/extended/20261201.parquet --history HISTORY --fit FIT.csv [SFS_FIT.csv] [--sfs SFS] \\
         --output OPS/analog/20261201.parquet
+
+F1 to F5 are the five planned forecasts; F6 and F7 are F4 and F5 with NOAA's SFS Beta (the coming
+successor of CFSv2) in place of CFSv2 after the weekly part, to compare the two.
 
 Each forecast of FORECASTS takes the members of its daily system from the product (lead days -4 on) up to the
 last day that system reaches, at most day 22: AIFS and WN2 to 22, IFS to 15, GEFS to 16. From the next day to
@@ -20,7 +24,10 @@ before the date is used, as on the day of issue, and only the years it covers to
 3. In each block, catchment and column (tmean and precipitation): F, the mean over the system's members of
    their block means, against C, the mean of the years' block means. The members are mapped onto the history
    (adjust), so F and C share a climate. Temperature anomaly A = F - C; precipitation a = ln((F + EPS) /
-   (C + EPS)).
+   (C + EPS)). SFS (catchment_forecast.sfs) has monthly means only and is not mapped: its F is the mean over the
+   members of the run of run_month (or the month before, see sfs_run), C the model's climate from the reforecast
+   of the same version and start month (temperature along its linear trend at the start's year), each day of the
+   block taking its month's values.
 4. Shrinkage from the system's hindcast (fit): shift = beta A, factor = exp(beta a).
 5. From day to day the shift and the logarithm of the factor run linearly between the middles of the blocks,
    level before the first middle and after the last.
@@ -30,20 +37,22 @@ before the date is used, as on the day of issue, and only the years it covers to
    other columns stay as in the history.
 
 fit computes beta from the adjusted hindcast starts of each system in HINDCAST/SYSTEM_adjusted (each year
-mapped with a fit on the others, as adjust hindcast writes them). For every start, window of the system's block
+mapped with a fit on the others, as adjust hindcast writes them), and for sfs from each reforecast in
+SFS/reforecast (each year's model climate from the other years). For every start, window of the system's block
 length (WEEK or MONTH) and catchment, the forecast anomaly is taken as above and the observed one from the
 history, against the years other than the start's, moved to its year. beta is the slope through the origin of
 the observed anomaly on the forecast one over all catchments, per column, first lead day of the window in the
 run and month of its middle with the months either side (all months together when those hold fewer than
-MIN_YEARS years), limited to [0, 1], so a forecast without skill moves nothing. FIT.csv also gives the cases
-and years behind each beta, the correlation of the anomalies and the skill of the shift out of sample: one
-minus its mean squared error over that of the unshifted years, each year shifted with a beta fitted on the
-other years.
+MIN_YEARS years), limited to [0, 1], so a forecast without skill moves nothing. For sfs the rows are per version
+(system sfs-VERSION), start month (month) and first lead day of the window in the run, windows to SFS_HORIZON
+days, and beta is 0 with fewer than MIN_YEARS years. FIT.csv also gives the cases and years behind each beta,
+the correlation of the anomalies and the skill of the shift out of sample: one minus its mean squared error
+over that of the unshifted years, each year shifted with a beta fitted on the other years.
 
 make writes one table with forecast, part (member or analog), system (the daily system, or the system that
 shifts that day), init_time, member, lead_day, valid_date, project_id, source_date (the history's date of an
 analog row) and COLUMNS, and beside it OUTPUT with _blocks.csv in place of .parquet: every block's F, C,
-anomaly, beta and shift per catchment.
+anomaly, beta and shift per catchment, system being the key of the fit (sfs-VERSION for SFS).
 """
 
 import argparse
@@ -58,14 +67,19 @@ import numpy as np
 from .adjust import START, phase_curves
 from .complete import ANCHOR
 from .extended import COLUMNS
+from .sfs import add_months, previous, run_month
 
 
 # Forecast: (daily system of the product, weekly system, seasonal system of the extended table).
 FORECASTS = {'F1': ('aifs', 'ec46', 'seas5'), 'F2': ('wn2', 'ec46', 'seas5'), 'F3': ('ifs', 'ec46', 'seas5'),
-             'F4': ('gefs', 'gefs', 'cfs'), 'F5': ('wn2', 'gefs', 'cfs')}
+             'F4': ('gefs', 'gefs', 'cfs'), 'F5': ('wn2', 'gefs', 'cfs'),
+             'F6': ('gefs', 'gefs', 'sfs'), 'F7': ('wn2', 'gefs', 'sfs')}
 # System of the extended table: the folder of its hindcast (SYSTEM_adjusted) and the length of its blocks.
 WEEK, MONTH = 7, 30
 HINDCASTS = {'ec46': ('ec46', WEEK), 'gefs': ('gefs35', WEEK), 'cfs': ('cfs', MONTH), 'seas5': ('seas5', MONTH)}
+# The monthly seasonal system, not in the extended table (catchment_forecast.sfs), and the days of its runs fitted.
+SFS = 'sfs'
+SFS_HORIZON = 280
 MEMBER_DAYS = 22
 LAST = 180
 MIN_WEEK, MIN_MONTH = 4, 10
@@ -253,14 +267,174 @@ def estimate(system, cases):
     return rows
 
 
-def fit(history_path, hindcast, output, systems=tuple(HINDCASTS)):
+def read_monthly(path, projects):
+    """(version, start dates, {column: starts x months x projects}) of an SFS table, the means over its members."""
+    import pyarrow.parquet as pq
+    table = pq.read_table(path, columns=['version', 'init_time', 'member', 'lead_month', 'project_id', *SHIFTED])
+    starts, start = np.unique(table['init_time'].to_numpy(zero_copy_only=False).astype('datetime64[D]'),
+                              return_inverse=True)
+    member = np.unique(table['member'].to_numpy(zero_copy_only=False).astype(str), return_inverse=True)[1]
+    lead = table['lead_month'].to_numpy(zero_copy_only=False).astype(int)
+    ids = table['project_id'].to_numpy(zero_copy_only=False)
+    missing = set(projects) - set(ids)
+    if missing:
+        raise ValueError(f'{path} has no {", ".join(sorted(missing))}')
+    position = {project: i for i, project in enumerate(projects)}
+    project = np.array([position.get(p, -1) for p in ids])
+    ok = project >= 0
+    means = {}
+    for column in SHIFTED:
+        values = np.full((len(starts), member.max() + 1, lead.max() + 1, len(projects)), np.nan)
+        values[start[ok], member[ok], lead[ok], project[ok]] = \
+            table[column].to_numpy(zero_copy_only=False).astype(float)[ok]
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)
+            means[column] = np.nanmean(values, axis=1)
+    return str(table['version'][0]), [day.astype(object) for day in starts], means
+
+
+def climate(years, means, column, year, leave_out=None):
+    """The model's climate (months x projects) from a reforecast's yearly means (years x months x projects): for
+    temperature their linear trend over the years at year, as the history's years are moved; for precipitation
+    their mean. leave_out drops one year."""
+    keep = np.asarray(years) != leave_out
+    x, y = np.asarray(years, float)[keep], means[keep]
+    if column != 'tmean_degC':
+        return y.mean(axis=0)
+    dx = x - x.mean()
+    slope = np.tensordot(dx, y - y.mean(axis=0), axes=(0, 0)) / (dx * dx).sum()
+    return y.mean(axis=0) + slope * (year - x.mean())
+
+
+class Monthly:
+    """A run of the monthly system seen from the day of issue: per month from its start, the mean over its members
+    and the model's climate (months x projects per column), and its rows in the fit (key, start month)."""
+
+    def __init__(self, key, start, forecast, climate_, day):
+        months = min(min(v.shape[0] for v in forecast.values()), min(v.shape[0] for v in climate_.values()))
+        self.key, self.start = key, start
+        self.forecast = {column: values[:months] for column, values in forecast.items()}
+        self.climate = {column: values[:months] for column, values in climate_.items()}
+        self.offset = (day - start).days
+        self.reach = (add_months(start, months) - day).days
+
+    def lead(self, number):
+        """The run's lead day (its 1st day is 1) of day number of the issue (the day itself is 1)."""
+        return self.offset + number
+
+    def means(self, column, day, numbers):
+        """(forecast, climate) means per project over the days numbers from day, each day taking its month."""
+        month = ((np.datetime64(day) + numbers - 1).astype('datetime64[M]') - np.datetime64(self.start, 'M'))
+        index = month.astype(int)
+        return self.forecast[column][index].mean(axis=0), self.climate[column][index].mean(axis=0)
+
+
+def sfs_run(folder, day, projects):
+    """The Monthly of the SFS run used on day: that of run_month, or of the month before when it or its
+    reforecast is not in folder; None without either."""
+    for start in (run_month(day), previous(run_month(day))):
+        path = folder / 'forecast' / f'{start:%Y%m}.parquet'
+        if not path.exists():
+            continue
+        version, _, means = read_monthly(path, projects)
+        reference = folder / 'reforecast' / f'{version}_{start:%m}.parquet'
+        if not reference.exists():
+            print(f'{SFS}: no {reference.name} for the run of {start:%Y-%m}', flush=True)
+            continue
+        _, starts, past = read_monthly(reference, projects)
+        years = [s.year for s in starts]
+        return Monthly(f'{SFS}-{version}', start, {column: means[column][0] for column in SHIFTED},
+                       {column: climate(years, past[column], column, start.year) for column in SHIFTED}, day)
+    print(f'{SFS}: no run in {folder} for {day}', flush=True)
+    return None
+
+
+def sfs_cases(path, projects, first, grid, slope):
+    """(key, start month, cases) of an SFS reforecast table: for each of its years inside the history, every
+    window of MONTH days from the run's lead days 1 on to SFS_HORIZON and every catchment, the forecast anomaly
+    against the model's climate of the other years, each day taking its month, and the observed one against the
+    other years of the history moved to that year."""
+    version, starts, means = read_monthly(path, projects)
+    years = [start.year for start in starts]
+    count = next(iter(grid.values())).shape[1]
+    months = means['tmean_degC'].shape[1]
+    cases = {key: [] for key in ('lead', 'month', 'year', *[f'{c}_{k}' for c in SHIFTED for k in ('fc', 'ob')])}
+    for i, start in enumerate(starts):
+        length = min(SFS_HORIZON, (add_months(start, months) - start).days)
+        offsets = np.arange(length)
+        index = (np.datetime64(start) - first).astype(int) + offsets
+        if length < MONTH or index.min() < 0 or index.max() >= count:
+            continue
+        others, _, trace = traces(first, grid, start, offsets, SHIFTED, exclude=start.year)
+        if len(others) < 2:
+            continue
+        trace['tmean_degC'] = trace['tmean_degC'] + (slope * (start.year - np.array(others))[:, None])[:, None, :]
+        month = ((np.datetime64(start) + offsets).astype('datetime64[M]') - np.datetime64(start, 'M')).astype(int)
+        windows = length - MONTH + 1
+        for column in SHIFTED:
+            model = climate(years, means[column], column, start.year, leave_out=start.year)
+            forecast = window_means(means[column][i][month], MONTH, 0)
+            expected = window_means(model[month], MONTH, 0)
+            history = window_means(trace[column], MONTH, 1).mean(axis=0)
+            observed = window_means(grid[column][:, index].T, MONTH, 0)
+            cases[f'{column}_fc'].append(anomaly(column, forecast, expected).ravel())
+            cases[f'{column}_ob'].append(anomaly(column, observed, history).ravel())
+        cases['lead'].append(np.repeat(np.arange(1, windows + 1), len(projects)))
+        cases['month'].append(np.full(windows * len(projects), start.month))
+        cases['year'].append(np.full(windows * len(projects), start.year))
+    return (f'{SFS}-{version}', starts[0].month,
+            {key: np.concatenate(value) if value else np.array([]) for key, value in cases.items()})
+
+
+def estimate_monthly(key, month, cases):
+    """The rows of FIT for one SFS reforecast: per column and first lead day of the run, month being its start
+    month; beta is 0 where fewer than MIN_YEARS years are behind it."""
+    rows = []
+    for column in SHIFTED:
+        fc, ob = cases[f'{column}_fc'], cases[f'{column}_ob']
+        ok = np.isfinite(fc) & np.isfinite(ob)
+        lead, year, fc, ob = (array[ok] for array in (cases['lead'], cases['year'], fc, ob))
+        order = np.argsort(lead, kind='stable')
+        lead, year, fc, ob = (array[order] for array in (lead, year, fc, ob))
+        firsts, bounds = np.unique(lead, return_index=True)
+        bounds = np.r_[bounds, len(lead)]
+        for i, first_lead in enumerate(firsts):
+            part = slice(bounds[i], bounds[i + 1])
+            beta, correlation, skill = regress(fc[part], ob[part], year[part])
+            count = len(np.unique(year[part]))
+            rows.append([key, column, int(first_lead), month, round(beta if count >= MIN_YEARS else 0., 4),
+                         bounds[i + 1] - bounds[i], count, 0, round(correlation, 4), round(skill, 4)])
+    return rows
+
+
+def fit(history_path, hindcast, output, systems=tuple(HINDCASTS), sfs=None):
     import pyarrow.parquet as pq
     projects = sorted(set(pq.read_table(history_path, columns=['project_id'])['project_id']
                           .to_numpy(zero_copy_only=False)))
     first, grid = read_history(history_path, projects)
     slope = trends(first, grid)
     rows = []
+    if SFS in systems:
+        paths = sorted((Path(sfs) / 'reforecast').glob('*.parquet')) if sfs else []
+        if not paths:
+            print(f'{SFS}: no reforecast in {sfs}', flush=True)
+        for path in paths:
+            try:
+                key, month, cases = sfs_cases(path, projects, first, grid, slope)
+            except Exception as error:
+                print(f'{path.name}: not fitted ({error})', flush=True)
+                continue
+            if not len(cases['lead']):
+                print(f'{path.name}: no year inside the history', flush=True)
+                continue
+            part = estimate_monthly(key, month, cases)
+            rows += part
+            print(f'{path.name}: {key}, start month {month}, {len(np.unique(cases["year"]))} years, windows of '
+                  f'{MONTH} days from lead day 1 to {cases["lead"].max()}, beta '
+                  f'{np.median([row[4] for row in part]):.2f} median', flush=True)
     for system in systems:
+        if system == SFS:
+            continue
         folder, length = HINDCASTS[system]
         paths = sorted((hindcast / f'{folder}_adjusted').glob(START))
         if not paths:
@@ -276,7 +450,7 @@ def fit(history_path, hindcast, output, systems=tuple(HINDCASTS)):
         print(f'{system}: {len(paths)} starts, {len(cases["lead"]):,} cases, windows of {length} days from lead '
               f'day {cases["lead"].min()} to {cases["lead"].max()}, beta {np.median(beta):.2f} median', flush=True)
     if not rows:
-        raise ValueError(f'No hindcast in {hindcast}')
+        raise ValueError(f'No hindcast in {hindcast or sfs}')
     output.parent.mkdir(parents=True, exist_ok=True)
     partial = output.with_suffix('.part')
     with open(partial, 'w', newline='') as stream:
@@ -287,10 +461,13 @@ def fit(history_path, hindcast, output, systems=tuple(HINDCASTS)):
     print(f'Wrote {output}', flush=True)
 
 
-def load_fit(path):
-    """{(system, column): (first lead days, months x first lead days of beta)}."""
-    with open(path, newline='') as stream:
-        rows = list(csv.DictReader(stream))
+def load_fit(paths):
+    """{(system, column): (first lead days, months x first lead days of beta, months that have rows)} of one fit
+    or several."""
+    rows = []
+    for path in [paths] if isinstance(paths, (str, Path)) else paths:
+        with open(path, newline='') as stream:
+            rows += list(csv.DictReader(stream))
     out = {}
     for key in sorted({(row['system'], row['column']) for row in rows}):
         part = [row for row in rows if (row['system'], row['column']) == key]
@@ -298,15 +475,16 @@ def load_fit(path):
         beta = np.zeros((12, len(leads)))
         for row in part:
             beta[int(row['month']) - 1, np.searchsorted(leads, int(row['first_lead_day']))] = float(row['beta'])
-        out[key] = leads, beta
+        out[key] = leads, beta, {int(row['month']) for row in part}
     return out
 
 
 def lookup(fitted, system, column, first_lead, month):
-    """beta of a block whose run starts it at first_lead, in month; 0 for a system without a fit."""
+    """beta of a block whose run starts it at first_lead, in month (for sfs the run's start month); 0 for a
+    system without a fit."""
     if (system, column) not in fitted:
         return 0.
-    leads, beta = fitted[system, column]
+    leads, beta, _ = fitted[system, column]
     return float(beta[month - 1, np.clip(np.searchsorted(leads, first_lead, side='right') - 1, 0, len(leads) - 1)])
 
 
@@ -370,28 +548,35 @@ def shifts(name, blocks, systems, trace, day, start_day, projects, fitted, repor
     for first, last, system in blocks:
         days = np.arange(first, last + 1)
         entry = systems.get(system)
-        reach = entry[2] if entry else 0
+        monthly = isinstance(entry, Monthly)
+        reach = 0 if entry is None else entry.reach if monthly else entry[2]
         covered = days[days <= reach]
         centres.append((first + last) / 2)
         if len(covered) < len(days) / 2:
             shift.append(np.zeros(len(projects)))
             factor.append(np.zeros(len(projects)))
             continue
-        values, leads, _ = entry
         owner[first - start_day:last - start_day + 1] = system
-        first_lead = int(round(leads[covered[0]]))
         month = (np.datetime64(day) + int(round((first + last) / 2)) - 1).astype('datetime64[M]').astype(int) % 12 + 1
+        if monthly:
+            key, first_lead, fit_month = entry.key, entry.lead(int(covered[0])), entry.start.month
+        else:
+            values, leads, _ = entry
+            key, first_lead, fit_month = system, int(round(leads[covered[0]])), month
         moved = {}
         for column, out in (('tmean_degC', shift), ('precipitation_mm', factor)):
-            forecast = values[column][:, covered].mean(axis=1).mean(axis=0)
-            climate = trace[column][:, covered - start_day].mean(axis=1).mean(axis=0)
-            beta = lookup(fitted, system, column, first_lead, month)
-            moved[column] = beta * anomaly(column, forecast, climate)
+            if monthly:
+                forecast, expected = entry.means(column, day, covered)
+            else:
+                forecast = values[column][:, covered].mean(axis=1).mean(axis=0)
+                expected = trace[column][:, covered - start_day].mean(axis=1).mean(axis=0)
+            beta = lookup(fitted, key, column, first_lead, fit_month)
+            moved[column] = beta * anomaly(column, forecast, expected)
             out.append(moved[column])
             for p, project in enumerate(projects):
-                report.append([name, system, first, last, first_lead, month, project, column,
-                               round(float(forecast[p]), 4), round(float(climate[p]), 4),
-                               round(float(anomaly(column, forecast[p], climate[p])), 4), beta,
+                report.append([name, key, first, last, first_lead, month, project, column,
+                               round(float(forecast[p]), 4), round(float(expected[p]), 4),
+                               round(float(anomaly(column, forecast[p], expected[p])), 4), beta,
                                round(float(moved[column][p] if column == 'tmean_degC'
                                            else np.exp(moved[column][p])), 4)])
     every = np.arange(start_day, LAST + 1)
@@ -401,7 +586,7 @@ def shifts(name, blocks, systems, trace, day, start_day, projects, fitted, repor
     return interpolate(shift), interpolate(factor), owner
 
 
-def make(day, product_path, extended_path, history_path, fit_path, output):
+def make(day, product_path, extended_path, history_path, fit_path, output, sfs=None):
     import pyarrow as pa
     import pyarrow.parquet as pq
     from catchment_history.debias import snow_fraction
@@ -416,10 +601,24 @@ def make(day, product_path, extended_path, history_path, fit_path, output):
     curves = phase_curves(history_path)
     centre, width = np.array([curves[project] for project in projects]).T
     systems = extended_systems(extended_path, day, projects)
+    if sfs is not None:
+        try:
+            run = sfs_run(Path(sfs), day, projects)
+        except Exception as error:   # SFS must not stop F1 to F5
+            print(f'{SFS}: not used ({error})', flush=True)
+            run = None
+        if run is not None:
+            systems[SFS] = run
+            print(f'{SFS}: the run of {run.start:%Y-%m} ({run.key}), to day {run.reach}', flush=True)
     fitted = load_fit(fit_path)
     for name in sorted({s for _, weekly, seasonal in FORECASTS.values() for s in (weekly, seasonal)}):
-        if name in systems and (name, 'tmean_degC') not in fitted:
-            print(f'{name}: not in {fit_path.name}, so its blocks shift nothing', flush=True)
+        entry = systems.get(name)
+        if isinstance(entry, Monthly):
+            if entry.start.month not in fitted.get((entry.key, 'tmean_degC'), (0, 0, set()))[2]:
+                print(f'{entry.key}: no fit for start month {entry.start.month}, so its blocks shift nothing',
+                      flush=True)
+        elif entry is not None and (name, 'tmean_degC') not in fitted:
+            print(f'{name}: not in the fit, so its blocks shift nothing', flush=True)
     issued = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
     schema = pa.schema([('forecast', pa.string()), ('part', pa.string()), ('system', pa.string()),
                         ('init_time', pa.timestamp('s', tz='UTC')), ('member', pa.string()),
@@ -505,24 +704,31 @@ def main(argv=None):
     commands = parser.add_subparsers(dest='command', required=True)
     fit_parser = commands.add_parser('fit', help='Fit beta on the extended-range and seasonal hindcasts')
     fit_parser.add_argument('--history', required=True, type=Path, help='Delivered history table (Parquet)')
-    fit_parser.add_argument('--hindcast', required=True, type=Path,
-                            help='Folder with the SYSTEM_adjusted folders of ' + ', '.join(
-                                folder for folder, _ in HINDCASTS.values()))
+    fit_parser.add_argument('--hindcast', type=Path, help='Folder with the SYSTEM_adjusted folders of ' + ', '.join(
+                                folder for folder, _ in HINDCASTS.values()) + ' (not needed for sfs alone)')
+    fit_parser.add_argument('--sfs', type=Path, help='Folder of the SFS tables (catchment_forecast.sfs), for sfs')
     fit_parser.add_argument('--output', required=True, type=Path, help='The fit to write (CSV)')
-    fit_parser.add_argument('--systems', nargs='+', choices=list(HINDCASTS), default=list(HINDCASTS))
-    make_parser = commands.add_parser('make', help='The five forecasts of one day')
+    fit_parser.add_argument('--systems', nargs='+', choices=[*HINDCASTS, SFS], default=list(HINDCASTS),
+                            help=f'Default: {" ".join(HINDCASTS)}')
+    make_parser = commands.add_parser('make', help='The forecasts of one day')
     make_parser.add_argument('--date', required=True, type=date.fromisoformat, help='The day of issue')
     make_parser.add_argument('--product', required=True, type=Path, help='The product of the day (Parquet)')
     make_parser.add_argument('--extended', type=Path, help='The extended-range table of the day; without it '
                                                            'the years are not shifted')
     make_parser.add_argument('--history', required=True, type=Path, help='Delivered history table (Parquet)')
-    make_parser.add_argument('--fit', required=True, type=Path, help='The fit (CSV)')
+    make_parser.add_argument('--fit', required=True, type=Path, nargs='+', help='The fit (CSV), or several')
+    make_parser.add_argument('--sfs', type=Path, help='Folder of the SFS tables; without it F6 and F7 are not '
+                                                      'shifted after the weekly part')
     make_parser.add_argument('--output', required=True, type=Path, help='The table to write (Parquet)')
     args = parser.parse_args(argv)
     if args.command == 'fit':
-        fit(args.history, args.hindcast, args.output, tuple(args.systems))
+        if any(system != SFS for system in args.systems) and args.hindcast is None:
+            parser.error('--hindcast is needed for ' + ' '.join(s for s in args.systems if s != SFS))
+        if SFS in args.systems and args.sfs is None:
+            parser.error('--sfs is needed for sfs')
+        fit(args.history, args.hindcast, args.output, tuple(args.systems), args.sfs)
     else:
-        make(args.date, args.product, args.extended, args.history, args.fit, args.output)
+        make(args.date, args.product, args.extended, args.history, args.fit, args.output, args.sfs)
     return 0
 
 

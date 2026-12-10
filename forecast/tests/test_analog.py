@@ -8,6 +8,7 @@ from catchment_forecast import analog
 from catchment_forecast.extended import COLUMNS
 
 pa = pytest.importorskip('pyarrow')
+pytest.importorskip('pyarrow.compute')
 pq = pytest.importorskip('pyarrow.parquet')
 pytest.importorskip('pandas')
 
@@ -97,6 +98,50 @@ def frame(columns):
     return pa.table(columns)
 
 
+def sfs_table(path, version, starts, months, members, values):
+    """An SFS table (catchment_forecast.sfs) with values(start, month, project index) for every member."""
+    rows = [(start, member, k, p) for start in starts for member in members for k in range(months)
+            for p in range(len(PROJECTS))]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({
+        'system': ['sfs'] * len(rows), 'version': [version] * len(rows),
+        'init_time': pa.array([datetime(s.year, s.month, 1, tzinfo=timezone.utc) for s, *_ in rows],
+                              pa.timestamp('s', tz='UTC')),
+        'member': [m for _, m, _, _ in rows], 'lead_month': pa.array([k for *_, k, _ in rows], pa.int8()),
+        'valid_month': pa.array([analog.add_months(s, k) for s, _, k, _ in rows], pa.date32()),
+        'project_id': [PROJECTS[p] for *_, p in rows],
+        'tmean_degC': [values(s, k, p)[0] for s, _, k, p in rows],
+        'precipitation_mm': [values(s, k, p)[1] for s, _, k, p in rows]}), path)
+
+
+def test_sfs_fit_gives_high_beta_for_a_reforecast_that_saw_the_months(tmp_path):
+    table = history_table(tmp_path / 'history.parquet')
+    days = table['date'].to_numpy(zero_copy_only=False).astype('datetime64[D]')
+    months = days.astype('datetime64[M]')
+    project = np.asarray(table['project_id'])
+    monthly = {}
+    for column in analog.SHIFTED:
+        values = np.asarray(table[column])
+        for p, name in enumerate(PROJECTS):
+            rows = project == name
+            for month in np.unique(months[rows]):
+                monthly[column, month, p] = values[rows][months[rows] == month].mean()
+    starts = [date(year, 1, 1) for year in range(1996, 2026)]
+    seen = lambda start, k, p: tuple(monthly[c, np.datetime64(analog.add_months(start, k), 'M'), p]
+                                     for c in analog.SHIFTED)
+    sfs_table(tmp_path / 'sfs' / 'reforecast' / 'beta1_01.parquet', 'beta1', starts, 12, ['0', '1'], seen)
+    out = tmp_path / 'sfs_fit.csv'
+    analog.fit(tmp_path / 'history.parquet', None, out, ('sfs',), tmp_path / 'sfs')
+    rows = list(csv.DictReader(open(out)))
+    assert {(row['system'], row['month']) for row in rows} == {('sfs-beta1', '1')}
+    leads = sorted({int(row['first_lead_day']) for row in rows})
+    assert leads == list(range(1, analog.SFS_HORIZON - analog.MONTH + 2))
+    assert all(int(row['years']) == 30 and 0 <= float(row['beta']) <= 1 for row in rows)
+    for row in rows:
+        if row['first_lead_day'] == '1':
+            assert float(row['beta']) > .8 and float(row['skill']) > .6 and float(row['correlation']) > .9
+
+
 def test_make_takes_the_members_then_the_shifted_years(tmp_path):
     history = history_table(tmp_path / 'history.parquet')
     day = date(2026, 12, 1)
@@ -134,12 +179,23 @@ def test_make_takes_the_members_then_the_shifted_years(tmp_path):
             for column in analog.SHIFTED:
                 for month in range(1, 13):
                     writer.writerow([system, column, 1, month, 1, 100, 20, 0, .5, .2])
+    # SFS: on 12-01 the run of November (version beta1), 5 degC and 4 mm a day against a model climate of 2 and 2.
+    sfs = tmp_path / 'sfs'
+    sfs_table(sfs / 'forecast' / '202611.parquet', 'beta1', [date(2026, 11, 1)], 12, ['0', '1', '2'],
+              lambda start, k, p: (5., 4.))
+    sfs_table(sfs / 'reforecast' / 'beta1_11.parquet', 'beta1', [date(y, 11, 1) for y in range(1991, 2026)], 12,
+              ['0', '1'], lambda start, k, p: (2., 2.))
+    with open(tmp_path / 'sfs_fit.csv', 'w', newline='') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(analog.FIT)
+        for column in analog.SHIFTED:
+            writer.writerow(['sfs-beta1', column, 1, 11, 1, 100, 30, 0, .5, .2])
     out = tmp_path / 'analog' / '20261201.parquet'
     analog.make(day, tmp_path / 'product.parquet', tmp_path / 'extended.parquet', tmp_path / 'history.parquet',
-                tmp_path / 'fit.csv', out)
+                [tmp_path / 'fit.csv', tmp_path / 'sfs_fit.csv'], out, sfs)
     table = pq.read_table(out).to_pandas()
     blocks = list(csv.DictReader(open(out.with_name('20261201_blocks.csv'))))
-    assert sorted(table['forecast'].unique()) == ['F1', 'F3', 'F4']
+    assert sorted(table['forecast'].unique()) == ['F1', 'F3', 'F4', 'F6']
     members = table[table['part'] == 'member']
     for name, system, last in (('F1', 'aifs', 22), ('F3', 'ifs', 15), ('F4', 'gefs', 16)):
         rows = members[members['forecast'] == name]
@@ -157,6 +213,19 @@ def test_make_takes_the_members_then_the_shifted_years(tmp_path):
     assert set(f1[f1['lead_day'] == 23]['system']) == {'ec46'} and set(f1[f1['lead_day'] == 50]['system']) == {'seas5'}
     f4 = years[years['forecast'] == 'F4']
     assert set(f4[f4['lead_day'] == 17]['system']) == {'gefs'} and set(f4[f4['lead_day'] == 40]['system']) == {'cfs'}
+    f6 = years[years['forecast'] == 'F6']
+    assert set(f6[f6['lead_day'] == 17]['system']) == {'gefs'} and set(f6[f6['lead_day'] == 40]['system']) == {'sfs'}
+    assert f6['lead_day'].max() == analog.LAST
+    seasonal = [b for b in blocks if b['forecast'] == 'F6' and int(b['first_day']) >= 35]
+    assert {b['system'] for b in seasonal} == {'sfs-beta1'}
+    assert {(b['first_day'], b['first_lead_day']) for b in seasonal if b['project_id'] == 'ALPHA'
+            and b['column'] == 'tmean_degC'} == {('35', '65'), ('65', '95'), ('95', '125'), ('125', '155'),
+                                                ('155', '185')}
+    for b in seasonal:
+        if b['column'] == 'tmean_degC':
+            assert (float(b['forecast_mean']), float(b['climate_mean']), float(b['shift'])) == (5, 2, 3)
+        else:
+            assert float(b['shift']) == pytest.approx((4 + analog.EPS) / (2 + analog.EPS), rel=1e-3)
 
     first, grid = analog.read_history(tmp_path / 'history.parquet', PROJECTS, date(2026, 11, 25))
     slope = analog.trends(first, grid)
@@ -181,7 +250,32 @@ def test_make_takes_the_members_then_the_shifted_years(tmp_path):
         assert float(factor['shift']) == pytest.approx(expected, rel=1e-3)
         assert rows['precipitation_mm'].to_numpy() == pytest.approx(
             source['precipitation_mm'](project, when) * float(factor['shift']), rel=1e-3)
+    first, grid = analog.read_history(tmp_path / 'history.parquet', PROJECTS, date(2026, 11, 25))
+    late = f6[f6['lead_day'] == 80]
+    for project, p in zip(PROJECTS, range(len(PROJECTS))):
+        rows = late[late['project_id'] == project]
+        when = pd_date(rows['source_date'])
+        trend = slope[p] * (2026 - rows['member'].astype(int).to_numpy())
+        assert rows['tmean_degC'].to_numpy() == pytest.approx(source['tmean_degC'](project, when) + trend + 3,
+                                                              abs=1e-3)
     assert (years['rainfall_mm'] + years['snowfall_mm']).to_numpy() == pytest.approx(years['precipitation_mm'])
+
+    # An SFS table that lacks a catchment leaves F6 and F7 unshifted after the weekly part, the rest as before.
+    broken = tmp_path / 'broken'
+    sfs_table(broken / 'forecast' / '202611.parquet', 'beta1', [date(2026, 11, 1)], 12, ['0'],
+              lambda start, k, p: (5., 4.))
+    pq.write_table(pq.read_table(broken / 'forecast' / '202611.parquet').filter(
+        pa.compute.not_equal(pq.read_table(broken / 'forecast' / '202611.parquet')['project_id'], 'GAMMA')),
+        broken / 'forecast' / '202611.parquet')
+    (broken / 'reforecast').mkdir()
+    again = tmp_path / 'again' / '20261201.parquet'
+    analog.make(day, tmp_path / 'product.parquet', tmp_path / 'extended.parquet', tmp_path / 'history.parquet',
+                [tmp_path / 'fit.csv', tmp_path / 'sfs_fit.csv'], again, broken)
+    redo = pq.read_table(again).to_pandas()
+    same = lambda frame: frame[frame['forecast'] != 'F6'].reset_index(drop=True)
+    assert same(redo).equals(same(table))
+    f6 = redo[(redo['forecast'] == 'F6') & (redo['part'] == 'analog')]
+    assert f6[f6['lead_day'] == 80]['system'].isna().all()
     assert (years['snowfall_mm'] >= 0).all() and (years['rainfall_mm'] >= -1e-12).all()
 
 
