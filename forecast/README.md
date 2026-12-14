@@ -233,11 +233,14 @@ sbatch -A ACCOUNT -p PARTITION forecast/scripts/daily_ops.sh CONFIG
 ```
 
 runs the whole day: the history update to six days before today, then the
-product of today, and prints each system's members, lead days and blank
-values. `CONFIG` is a file of settings kept outside the repository (listed at
-the top of the script). Run it from `scrontab` once the runs are in, more than
-once a morning if wanted: a run that finds another going stops, and a later
-one finds the history up to date and remakes the product with what has
+product of today, and prints each system's members, lead days and blank values.
+The history update and each system's download go side by side, each in its own
+process with its own log (`daily_product.sbatch` and `daily_extended.sbatch`
+with `ONLY` set to the system), so the slowest source alone sets when the files
+are ready. `CONFIG` is a file of settings kept outside the repository (listed
+at the top of the script). Run it from `scrontab` once the runs are in, more
+than once a morning if wanted: a run that finds another going stops, and a
+later one finds the history up to date and remakes the product with what has
 arrived since.
 
 ## IFS ENS from ECMWF's open data
@@ -299,7 +302,7 @@ reforecasts and the SEAS5 starts (the Data Stores need the account's key in
 `~/.cdsapirc` and the S2S and seasonal licences accepted) and fits the mapping
 of each extended system whose tables are there. `daily_extended.sbatch` makes
 `OPS/extended/DATE.parquet`, and `daily_ops.sh` runs it after the product once
-any of these mappings exists.
+any of these mappings exists, each system's runs fetched beside the others.
 
 The seasonal run is selected using what was released before `DATE` at 00 UTC.
 The CDS releases ECMWF seasonal data on the 6th at 12 UTC, so dates through

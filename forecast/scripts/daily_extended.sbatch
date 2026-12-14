@@ -12,7 +12,10 @@
 #   cfs     CFSv2, the four runs of each of the CFS_DAYS days before DATE (default 7)
 #   seas5   SEAS5 of the latest month released before DATE at 00 UTC (the 6th at 12 UTC), from the Data Store; until the
 #           month's start is in, the one before
-# A run that is not in yet is left out, and the table is remade when the job runs again.
+# A run that is not in yet is left out, and the table is remade when the job runs again. With ONLY set to one of
+# ec46, gefs35, cfs or seas5, the job fetches, aggregates and maps only that system's run and makes no table:
+# daily_ops.sh runs one such job per system side by side, then this script without ONLY, which finds the runs
+# there and makes the table.
 #SBATCH --job-name=fc-extended
 #SBATCH --cpus-per-task=2
 #SBATCH --mem=8G
@@ -44,7 +47,7 @@ use() {
         tables+=(--table "$name=$ops/${system}_adjusted/$(basename "$table")")
     done
 }
-has() { [[ -f $hindcast/$1_adjusted/mapping.parquet ]]; }
+has() { [[ ( -z ${ONLY:-} || $ONLY == "$1" ) && -f $hindcast/$1_adjusted/mapping.parquet ]]; }
 
 if has ec46; then
     start=$(before 2)
@@ -88,6 +91,7 @@ print(f"{latest_month(date.fromisoformat(sys.argv[1])):%Y-%m}")' "$day")
     [[ -n $run ]] && use seas5 seas5 "$run"
 fi
 
+[[ -n ${ONLY:-} ]] && exit 0
 if (( ${#tables[@]} == 0 )); then
     echo "No extended-range run for $day" >&2
     exit 1

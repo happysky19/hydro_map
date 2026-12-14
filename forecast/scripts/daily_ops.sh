@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # The daily run: the history table to six days before today, the forecast product of today's 00 UTC runs, then the
 # extended-range and seasonal table of today (daily_extended.sbatch), when the hindcast has its mappings, and the
-# forecasts F1 to F7 to day 180 (catchment_forecast.analog), when the analog fit is there.
+# forecasts F1 to F7 to day 180 (catchment_forecast.analog), when the analog fit is there. The history update and
+# the run of each system (fetched, aggregated and mapped: daily_product.sbatch and daily_extended.sbatch with ONLY)
+# go side by side, each in its own process with its own log, printed here once it ends; the product, the table
+# and the forecasts are then made from the tables already there, so the slowest source alone sets the time.
 #
 #   sbatch [-A ACCOUNT -p PARTITION] forecast/scripts/daily_ops.sh CONFIG
 #
@@ -31,7 +34,7 @@
 # --mail-type=FAIL reports it.
 #SBATCH --job-name=daily-ops
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=16G
+#SBATCH --mem=48G
 #SBATCH --time=04:00:00
 #SBATCH --output=daily-ops_%j.out
 set -euo pipefail
@@ -56,14 +59,50 @@ if ! flock -n 9; then
 fi
 today=$(date -u +%F)
 stamp() { echo "$(date -u '+%F %T') UTC: $*"; }
+geojson=${HISTORY%.*}_catchments.geojson
+
+# Each part runs in the background with its output in its own log; await waits for parts and prints their logs.
+parts=$(mktemp -d)
+trap 'rm -rf "$parts"' EXIT
+declare -A part_of
+part() {
+    local name=$1
+    shift
+    ( set +e; stamp "$name"; "$@"; status=$?; stamp "$name: ended with status $status"; exit "$status" ) \
+        > "$parts/$name.log" 2>&1 &
+    part_of[$name]=$!
+}
+await() {
+    local name status=0
+    for name; do
+        wait "${part_of[$name]}" || status=1
+        cat "$parts/$name.log"
+    done
+    return "$status"
+}
 
 problems=()
-stamp "history to $(date -u -d '6 days ago' +%F)"
-DELIVERY=$HISTORY PYTHON=$HISTORY_PYTHON PYTHONPATH=$REPO/history/src history/scripts/daily_update.sh \
-    || problems+=('the history update failed')
+part history env DELIVERY="$HISTORY" PYTHON="$HISTORY_PYTHON" PYTHONPATH="$REPO/history/src" \
+    history/scripts/daily_update.sh
+daily=(gefs_day1 aifs wn2 gefs ifs) extended=()
+for system in "${daily[@]}"; do
+    part "$system" env ONLY="$system" bash forecast/scripts/daily_product.sbatch "$HISTORY" "$geojson" "$HINDCAST" \
+        "$AIFS_ROOT" "$WN2_ROOT" "$OPS" "$today"
+done
+for system in ec46 gefs35 cfs seas5; do
+    if [[ -f $HINDCAST/${system}_adjusted/mapping.parquet ]]; then
+        part "$system" env ONLY="$system" bash forecast/scripts/daily_extended.sbatch "$geojson" "$HINDCAST" "$OPS" \
+            "$today"
+        extended+=("$system")
+    fi
+done
+stamp "history to $(date -u -d '6 days ago' +%F) and the runs of ${today}, side by side"
+await history || problems+=('the history update failed')
+# A run that is not in yet is left out of the product, as before; its log says so.
+await "${daily[@]}" || true
 
 product_of() {
-    bash forecast/scripts/daily_product.sbatch "$HISTORY" "${HISTORY%.*}_catchments.geojson" "$HINDCAST" \
+    bash forecast/scripts/daily_product.sbatch "$HISTORY" "$geojson" "$HINDCAST" \
         "$AIFS_ROOT" "$WN2_ROOT" "$OPS" "$1" || echo "product of $1: not made"
 }
 # A day this job took up but left without a product (OPS/attempted/DATE) is tried again for CATCH_UP days.
@@ -92,14 +131,12 @@ for name in sorted(set(system)):
     rows = system == name
     print(f"{name}: {len(set(member[rows]))} members, lead days {lead[rows].min()} to {lead[rows].max()}, "
           f"{rows.sum():,} rows, {int(blank[rows].sum())} blank values")' "$product"
-for system in ec46 gefs35 cfs seas5; do
-    if [[ -f $HINDCAST/${system}_adjusted/mapping.parquet ]]; then
-        stamp "extended-range table of ${today}"
-        bash forecast/scripts/daily_extended.sbatch "${HISTORY%.*}_catchments.geojson" "$HINDCAST" "$OPS" "$today" \
-            || echo "extended-range table: not made"
-        break
-    fi
-done
+if (( ${#extended[@]} )); then
+    await "${extended[@]}" || true
+    stamp "extended-range table of ${today}"
+    bash forecast/scripts/daily_extended.sbatch "$geojson" "$HINDCAST" "$OPS" "$today" \
+        || echo "extended-range table: not made"
+fi
 fit=${ANALOG_FIT:-$HINDCAST/analog_fit.csv}
 sfs=${SFS_DIR:-$OPS/sfs}
 sfs_fit=$(dirname "$fit")/sfs_fit.csv
@@ -120,7 +157,7 @@ fi
 if [[ -d $sfs/reforecast ]]; then
     stamp "SFS runs and reforecasts out by ${today}"
     PYTHONPATH=$REPO/forecast/src:$REPO/history/src "$PYTHON" -m catchment_forecast.sfs latest --date "$today" \
-        --geojson "${HISTORY%.*}_catchments.geojson" --output "$sfs" || echo "SFS: no run with its reforecast"
+        --geojson "$geojson" --output "$sfs" || echo "SFS: no run with its reforecast"
     if [[ ! -f $sfs_fit || -n $(find "$sfs/reforecast" -name '*.parquet' -newer "$sfs_fit" -print -quit) ]]; then
         stamp "SFS fit"
         PYTHONPATH=$REPO/forecast/src:$REPO/history/src "$PYTHON" -m catchment_forecast.analog fit \

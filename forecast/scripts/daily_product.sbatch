@@ -18,7 +18,10 @@
 # IFS ENS run is fetched from ECMWF's open data once its last step is in (IFS_MEMBERS, default 51; IFS_SOURCE for
 # another copy). A system whose run is not there yet is left out; the product is remade when the job runs again.
 # The start tables are written before the product, so a run is kept even when the product fails, and a later job
-# for the same DATE uses the table of an AIFS or WN2 run that has left its archive.
+# for the same DATE uses the table of an AIFS or WN2 run that has left its archive. With ONLY set to one of
+# gefs_day1, aifs, wn2, gefs or ifs, the job fetches, aggregates and maps only that system's run and makes no
+# product: daily_ops.sh runs one such job per system side by side, then this script without ONLY, which finds the
+# tables there and makes the product.
 #SBATCH --job-name=fc-daily
 #SBATCH --cpus-per-task=2
 #SBATCH --mem=8G
@@ -41,24 +44,28 @@ print(date.fromisoformat(sys.argv[1]) - timedelta(days=int(sys.argv[2])))' "$day
 start=${day//-/}00
 source=()
 [[ -n ${GEFS_SOURCE:-} ]] && source=(--source "$GEFS_SOURCE")
+want() { [[ -z ${ONLY:-} || $ONLY == "$1" ]]; }
 
 # The five days before the start, from the GEFS archive on AWS; days already there are skipped.
-"$python" -m catchment_forecast.gefs --start "$(before 5)" --end "$(before 1)" --archive "$ops/gefs_day1_archive" \
-    --geojson "$geojson" --output "$ops/gefs_day1" --every-day --members 3 --hours 24 --delete \
-    ${source[@]+"${source[@]}"}
-gap=()
-for i in 5 4 3 2 1; do
-    table=$ops/gefs_day1/gefs/$(before $i | tr -d -)00.parquet
-    [[ -f $table && ! -f $ops/gefs_day1_adjusted/$(basename "$table") ]] && gap+=("$table")
-done
-if (( ${#gap[@]} )); then
-    "$python" -m catchment_forecast.adjust apply --mapping "$hindcast/gefs_day1_adjusted/mapping.parquet" \
-        --forecast "${gap[@]}" --output "$ops/gefs_day1_adjusted"
+if want gefs_day1; then
+    "$python" -m catchment_forecast.gefs --start "$(before 5)" --end "$(before 1)" --archive "$ops/gefs_day1_archive" \
+        --geojson "$geojson" --output "$ops/gefs_day1" --every-day --members 3 --hours 24 --delete \
+        ${source[@]+"${source[@]}"}
+    gap=()
+    for i in 5 4 3 2 1; do
+        table=$ops/gefs_day1/gefs/$(before $i | tr -d -)00.parquet
+        [[ -f $table && ! -f $ops/gefs_day1_adjusted/$(basename "$table") ]] && gap+=("$table")
+    done
+    if (( ${#gap[@]} )); then
+        "$python" -m catchment_forecast.adjust apply --mapping "$hindcast/gefs_day1_adjusted/mapping.parquet" \
+            --forecast "${gap[@]}" --output "$ops/gefs_day1_adjusted"
+    fi
 fi
 
 # The start's run of each system that is in.
 forecasts=()
 for system in aifs wn2; do
+    want "$system" || continue
     root=$4
     [[ $system == wn2 ]] && root=$5
     # A run removed from its archive after its table was made still counts.
@@ -76,7 +83,7 @@ for system in aifs wn2; do
     fi
 done
 # The start's GEFS run, when the hindcast has GEFS as a third ensemble; left out until the run is complete.
-if [[ -f $hindcast/gefs_adjusted/mapping.parquet ]]; then
+if want gefs && [[ -f $hindcast/gefs_adjusted/mapping.parquet ]]; then
     "$python" -m catchment_forecast.gefs --start "$day" --end "$day" --archive "$ops/gefs_archive" \
         --geojson "$geojson" --output "$ops" --every-day --members "${GEFS_MEMBERS:-11}" --hours "${GEFS_HOURS:-528}" \
         --weather --delete ${source[@]+"${source[@]}"} || echo "gefs: the run $start is not complete yet"
@@ -87,7 +94,7 @@ if [[ -f $hindcast/gefs_adjusted/mapping.parquet ]]; then
     fi
 fi
 # The start's IFS ENS run, when the hindcast has IFS; left out until its last step is in.
-if [[ -f $hindcast/ifs_adjusted/mapping.parquet ]]; then
+if want ifs && [[ -f $hindcast/ifs_adjusted/mapping.parquet ]]; then
     ifs_source=()
     [[ -n ${IFS_SOURCE:-} ]] && ifs_source=(--source "$IFS_SOURCE")
     "$python" -m catchment_forecast.ifs --start "$day" --end "$day" --every-day --members "${IFS_MEMBERS:-51}" \
@@ -99,6 +106,7 @@ if [[ -f $hindcast/ifs_adjusted/mapping.parquet ]]; then
         forecasts+=("$ops/ifs_adjusted")
     fi
 fi
+[[ -n ${ONLY:-} ]] && exit 0
 if (( ${#forecasts[@]} == 0 )); then
     echo "No run of $start is in yet" >&2
     exit 1
