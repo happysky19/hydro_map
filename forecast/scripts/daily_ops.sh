@@ -4,7 +4,8 @@
 # forecasts F1 to F7 to day 180 (catchment_forecast.analog), when the analog fit is there. The history update and
 # the run of each system (fetched, aggregated and mapped: daily_product.sbatch and daily_extended.sbatch with ONLY)
 # go side by side, each in its own process with its own log, printed here once it ends; the product, the table
-# and the forecasts are then made from the tables already there, so the slowest source alone sets the time.
+# and the forecasts are then made from the tables already there (FETCH=no), so the slowest source alone sets the
+# time and no download is tried twice.
 #
 #   sbatch [-A ACCOUNT -p PARTITION] forecast/scripts/daily_ops.sh CONFIG
 #
@@ -50,6 +51,7 @@ set +a
 for name in REPO PYTHON HISTORY_PYTHON HISTORY AORC_FULL WORK HINDCAST AIFS_ROOT WN2_ROOT OPS; do
     [[ -n ${!name:-} ]] || { echo "$1 does not set $name" >&2; exit 2; }
 done
+unset ONLY FETCH   # set below for each job, never taken from the environment
 cd "$REPO"
 mkdir -p "$OPS"
 exec 9>"$OPS/.daily_ops.lock"
@@ -64,18 +66,17 @@ geojson=${HISTORY%.*}_catchments.geojson
 # Each part runs in the background with its output in its own log; await waits for parts and prints their logs.
 parts=$(mktemp -d)
 trap 'rm -rf "$parts"' EXIT
-declare -A part_of
 part() {
     local name=$1
     shift
     ( set +e; stamp "$name"; "$@"; status=$?; stamp "$name: ended with status $status"; exit "$status" ) \
         > "$parts/$name.log" 2>&1 &
-    part_of[$name]=$!
+    echo $! > "$parts/$name.pid"
 }
 await() {
     local name status=0
     for name; do
-        wait "${part_of[$name]}" || status=1
+        wait "$(< "$parts/$name.pid")" || status=1
         cat "$parts/$name.log"
     done
     return "$status"
@@ -101,8 +102,9 @@ await history || problems+=('the history update failed')
 # A run that is not in yet is left out of the product, as before; its log says so.
 await "${daily[@]}" || true
 
+# The product of a day; with no as second argument, from the tables already there.
 product_of() {
-    bash forecast/scripts/daily_product.sbatch "$HISTORY" "$geojson" "$HINDCAST" \
+    env FETCH="${2:-yes}" bash forecast/scripts/daily_product.sbatch "$HISTORY" "$geojson" "$HINDCAST" \
         "$AIFS_ROOT" "$WN2_ROOT" "$OPS" "$1" || echo "product of $1: not made"
 }
 # A day this job took up but left without a product (OPS/attempted/DATE) is tried again for CATCH_UP days.
@@ -116,7 +118,7 @@ for back in $(seq "${CATCH_UP:-3}" -1 1); do
 done
 stamp "product of ${today}"
 touch "$OPS/attempted/$today"
-product_of "$today"
+product_of "$today" no
 
 product=$OPS/product/${today//-/}00.parquet
 [[ -f $product ]] || problems+=("no product of $today")
@@ -134,7 +136,7 @@ for name in sorted(set(system)):
 if (( ${#extended[@]} )); then
     await "${extended[@]}" || true
     stamp "extended-range table of ${today}"
-    bash forecast/scripts/daily_extended.sbatch "$geojson" "$HINDCAST" "$OPS" "$today" \
+    env FETCH=no bash forecast/scripts/daily_extended.sbatch "$geojson" "$HINDCAST" "$OPS" "$today" \
         || echo "extended-range table: not made"
 fi
 fit=${ANALOG_FIT:-$HINDCAST/analog_fit.csv}

@@ -236,12 +236,13 @@ runs the whole day: the history update to six days before today, then the
 product of today, and prints each system's members, lead days and blank values.
 The history update and each system's download go side by side, each in its own
 process with its own log (`daily_product.sbatch` and `daily_extended.sbatch`
-with `ONLY` set to the system), so the slowest source alone sets when the files
-are ready. `CONFIG` is a file of settings kept outside the repository (listed
-at the top of the script). Run it from `scrontab` once the runs are in, more
-than once a morning if wanted: a run that finds another going stops, and a
-later one finds the history up to date and remakes the product with what has
-arrived since.
+with `ONLY` set to the system); the product and the table are then made from
+the tables there with `FETCH=no`, so the slowest source alone sets when the
+files are ready and no download is tried twice. `CONFIG` is a file of settings
+kept outside the repository (listed at the top of the script). Run it from
+`scrontab` once the runs are in, more than once a morning if wanted: a run that
+finds another going stops, and a later one finds the history up to date and
+remakes the product with what has arrived since.
 
 ## IFS ENS from ECMWF's open data
 

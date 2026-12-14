@@ -20,8 +20,8 @@
 # The start tables are written before the product, so a run is kept even when the product fails, and a later job
 # for the same DATE uses the table of an AIFS or WN2 run that has left its archive. With ONLY set to one of
 # gefs_day1, aifs, wn2, gefs or ifs, the job fetches, aggregates and maps only that system's run and makes no
-# product: daily_ops.sh runs one such job per system side by side, then this script without ONLY, which finds the
-# tables there and makes the product.
+# product; with FETCH=no it fetches and aggregates nothing and makes the product from the tables already there.
+# daily_ops.sh runs one ONLY job per system side by side, then one with FETCH=no, so no download is tried twice.
 #SBATCH --job-name=fc-daily
 #SBATCH --cpus-per-task=2
 #SBATCH --mem=8G
@@ -45,12 +45,17 @@ start=${day//-/}00
 source=()
 [[ -n ${GEFS_SOURCE:-} ]] && source=(--source "$GEFS_SOURCE")
 want() { [[ -z ${ONLY:-} || $ONLY == "$1" ]]; }
+fetching() { [[ ${FETCH:-yes} != no ]]; }
+# Whether table needs mapping into folder: with FETCH=no, not when its mapped table is newer (just made by ONLY).
+due() { fetching || [[ ! $2/$(basename "$1") -nt $1 ]]; }
 
 # The five days before the start, from the GEFS archive on AWS; days already there are skipped.
 if want gefs_day1; then
-    "$python" -m catchment_forecast.gefs --start "$(before 5)" --end "$(before 1)" --archive "$ops/gefs_day1_archive" \
-        --geojson "$geojson" --output "$ops/gefs_day1" --every-day --members 3 --hours 24 --delete \
-        ${source[@]+"${source[@]}"}
+    if fetching; then
+        "$python" -m catchment_forecast.gefs --start "$(before 5)" --end "$(before 1)" \
+            --archive "$ops/gefs_day1_archive" --geojson "$geojson" --output "$ops/gefs_day1" --every-day --members 3 \
+            --hours 24 --delete ${source[@]+"${source[@]}"}
+    fi
     gap=()
     for i in 5 4 3 2 1; do
         table=$ops/gefs_day1/gefs/$(before $i | tr -d -)00.parquet
@@ -69,27 +74,34 @@ for system in aifs wn2; do
     root=$4
     [[ $system == wn2 ]] && root=$5
     # A run removed from its archive after its table was made still counts.
-    if [[ -d $root/$start ]]; then
+    if [[ -d $root/$start ]] && fetching; then
         "$python" -m catchment_forecast.aggregate --system "$system" --archive "$root" --geojson "$geojson" \
             --output "$ops" --start "$day" --end "$day"
     elif [[ ! -f $ops/$system/$start.parquet ]]; then
-        echo "$system: no run $start in $root"
+        echo "$system: no table of the run $start"
         continue
     fi
     if [[ -f $ops/$system/$start.parquet ]]; then
-        "$python" -m catchment_forecast.adjust apply --mapping "$hindcast/${system}_adjusted/mapping.parquet" \
-            --forecast "$ops/$system/$start.parquet" --output "$ops/${system}_adjusted"
+        if due "$ops/$system/$start.parquet" "$ops/${system}_adjusted"; then
+            "$python" -m catchment_forecast.adjust apply --mapping "$hindcast/${system}_adjusted/mapping.parquet" \
+                --forecast "$ops/$system/$start.parquet" --output "$ops/${system}_adjusted"
+        fi
         forecasts+=("$ops/${system}_adjusted")
     fi
 done
 # The start's GEFS run, when the hindcast has GEFS as a third ensemble; left out until the run is complete.
 if want gefs && [[ -f $hindcast/gefs_adjusted/mapping.parquet ]]; then
-    "$python" -m catchment_forecast.gefs --start "$day" --end "$day" --archive "$ops/gefs_archive" \
-        --geojson "$geojson" --output "$ops" --every-day --members "${GEFS_MEMBERS:-11}" --hours "${GEFS_HOURS:-528}" \
-        --weather --delete ${source[@]+"${source[@]}"} || echo "gefs: the run $start is not complete yet"
+    if fetching; then
+        "$python" -m catchment_forecast.gefs --start "$day" --end "$day" --archive "$ops/gefs_archive" \
+            --geojson "$geojson" --output "$ops" --every-day --members "${GEFS_MEMBERS:-11}" \
+            --hours "${GEFS_HOURS:-528}" --weather --delete ${source[@]+"${source[@]}"} \
+            || echo "gefs: the run $start is not complete yet"
+    fi
     if [[ -f $ops/gefs/$start.parquet ]]; then
-        "$python" -m catchment_forecast.adjust apply --mapping "$hindcast/gefs_adjusted/mapping.parquet" \
-            --forecast "$ops/gefs/$start.parquet" --output "$ops/gefs_adjusted"
+        if due "$ops/gefs/$start.parquet" "$ops/gefs_adjusted"; then
+            "$python" -m catchment_forecast.adjust apply --mapping "$hindcast/gefs_adjusted/mapping.parquet" \
+                --forecast "$ops/gefs/$start.parquet" --output "$ops/gefs_adjusted"
+        fi
         forecasts+=("$ops/gefs_adjusted")
     fi
 fi
@@ -97,12 +109,16 @@ fi
 if want ifs && [[ -f $hindcast/ifs_adjusted/mapping.parquet ]]; then
     ifs_source=()
     [[ -n ${IFS_SOURCE:-} ]] && ifs_source=(--source "$IFS_SOURCE")
-    "$python" -m catchment_forecast.ifs --start "$day" --end "$day" --every-day --members "${IFS_MEMBERS:-51}" \
-        --archive "$ops/ifs_archive" --geojson "$geojson" --output "$ops" --delete ${ifs_source[@]+"${ifs_source[@]}"} \
-        || echo "ifs: the run $start failed"
+    if fetching; then
+        "$python" -m catchment_forecast.ifs --start "$day" --end "$day" --every-day --members "${IFS_MEMBERS:-51}" \
+            --archive "$ops/ifs_archive" --geojson "$geojson" --output "$ops" --delete \
+            ${ifs_source[@]+"${ifs_source[@]}"} || echo "ifs: the run $start failed"
+    fi
     if [[ -f $ops/ifs/$start.parquet ]]; then
-        "$python" -m catchment_forecast.adjust apply --mapping "$hindcast/ifs_adjusted/mapping.parquet" \
-            --forecast "$ops/ifs/$start.parquet" --output "$ops/ifs_adjusted"
+        if due "$ops/ifs/$start.parquet" "$ops/ifs_adjusted"; then
+            "$python" -m catchment_forecast.adjust apply --mapping "$hindcast/ifs_adjusted/mapping.parquet" \
+                --forecast "$ops/ifs/$start.parquet" --output "$ops/ifs_adjusted"
+        fi
         forecasts+=("$ops/ifs_adjusted")
     fi
 fi
