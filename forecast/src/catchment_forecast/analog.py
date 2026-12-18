@@ -6,6 +6,10 @@ history's years shifted by what an extended-range and then a seasonal system say
     python -m catchment_forecast.analog make --date 2026-12-01 --product OPS/product/2026120100.parquet \\
         --extended OPS/extended/20261201.parquet --history HISTORY --fit FIT.csv [SFS_FIT.csv] [--sfs SFS] \\
         --output OPS/analog/20261201.parquet
+    python -m catchment_forecast.analog make --raw --date 2026-12-01 --product ... --extended ... --history HISTORY \\
+        [--sfs SFS] --output OPS/analog_raw/20261201.parquet
+    python -m catchment_forecast.analog members --date 2026-12-01 --product ... --extended ... \\
+        --output OPS/members/20261201.parquet
 
 F1 to F5 are the five planned forecasts; F6 and F7 are F4 and F5 with NOAA's SFS Beta (the coming
 successor of CFSv2) in place of CFSv2 after the weekly part, to compare the two.
@@ -28,7 +32,9 @@ before the date is used, as on the day of issue, and only the years it covers to
    members of the run of run_month (or the month before, see sfs_run), C the model's climate from the reforecast
    of the same version and start month (temperature along its linear trend at the start's year), each day of the
    block taking its month's values.
-4. Shrinkage from the system's hindcast (fit): shift = beta A, factor = exp(beta a).
+4. Shrinkage from the system's hindcast (fit): shift = beta A, factor = exp(beta a). With --raw beta is 1 in
+   every block and no fit is read: the years take the system's whole anomaly, so their mean over a block is
+   near the system's own mean (step 5 smooths it between blocks).
 5. From day to day the shift and the logarithm of the factor run linearly between the middles of the blocks,
    level before the first middle and after the last.
 6. Each year: tmean, tmax and tmin plus the trend and the shift; precipitation times the factor, its snow
@@ -53,12 +59,23 @@ make writes one table with forecast, part (member or analog), system (the daily 
 shifts that day), init_time, member, lead_day, valid_date, project_id, source_date (the history's date of an
 analog row) and COLUMNS, and beside it OUTPUT with _blocks.csv in place of .parquet: every block's F, C,
 anomaly, beta and shift per catchment, system being the key of the fit (sfs-VERSION for SFS).
+
+members makes F1 to F5 from the systems' own members alone, joined member by member as GloFAS joins its medium
+and extended ranges: the daily system's members to the same day as above, then the weekly system's to the last
+day all of them reach, then the seasonal system's to day LAST, or as far as they reach. A forecast has as many
+members as the last system it takes; its member k (named 01 on) is the k-th member of each system in natural
+order (the control first), cycling through a system with fewer and leaving out the rest of one with more (EC46
+has 101). They are mapped onto the history as in the product and the extended table, with no other change. F6
+and F7 are left out, as SFS has monthly means only. The table has forecast, system, init_time, member,
+source_member (the system's own member), lead_day, valid_date, project_id and COLUMNS; after the daily part
+init_time is the day of issue and lead_day counts from it, as for the years in make.
 """
 
 import argparse
 import csv
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+import re
 import sys
 import warnings
 
@@ -481,7 +498,9 @@ def load_fit(paths):
 
 def lookup(fitted, system, column, first_lead, month):
     """beta of a block whose run starts it at first_lead, in month (for sfs the run's start month); 0 for a
-    system without a fit."""
+    system without a fit, 1 for every block when fitted is None (raw)."""
+    if fitted is None:
+        return 1.
     if (system, column) not in fitted:
         return 0.
     leads, beta, _ = fitted[system, column]
@@ -505,13 +524,15 @@ def blocks_of(first, weekly_reach, last=LAST):
     return blocks
 
 
-def extended_systems(path, day, projects):
-    """{system: (values {column: members x days x projects}, mean lead day of the runs per day, reach)} of the
-    extended table, days counted from day as day 1; reach is the last day every member has."""
+def extended_systems(path, day, projects, columns=SHIFTED):
+    """{system: (values {column: members x days x projects}, mean lead day of the runs per day, reach, member
+    names)} of the extended table's columns, days counted from day as day 1; reach is the last day every member
+    has."""
     import pyarrow.parquet as pq
     if path is None or not Path(path).exists():
         return {}
-    table = pq.read_table(path, columns=['system', 'member', 'lead_day', 'valid_date', 'project_id', *SHIFTED])
+    table = pq.read_table(path, columns=['system', 'member', 'lead_day', 'valid_date', 'project_id',
+                                         *dict.fromkeys([*SHIFTED, *columns])])
     system = table['system'].to_numpy(zero_copy_only=False).astype(str)
     member = table['member'].to_numpy(zero_copy_only=False).astype(str)
     lead = table['lead_day'].to_numpy(zero_copy_only=False).astype(float)
@@ -525,7 +546,7 @@ def extended_systems(path, day, projects):
         names, code = np.unique(member[rows], return_inverse=True)
         size = number[rows].max() + 1
         values = {}
-        for column in SHIFTED:
+        for column in dict.fromkeys([*SHIFTED, *columns]):
             values[column] = np.full((len(names), size, len(projects)), np.nan)
             values[column][code, number[rows], project[rows]] = \
                 table[column].to_numpy(zero_copy_only=False).astype(float)[rows]
@@ -537,7 +558,7 @@ def extended_systems(path, day, projects):
             reach += 1
         with warnings.catch_warnings():
             warnings.simplefilter('ignore', RuntimeWarning)
-            out[str(name)] = values, np.nanmean(leads, axis=0), reach
+            out[str(name)] = values, np.nanmean(leads, axis=0), reach, [str(n) for n in names]
     return out
 
 
@@ -561,7 +582,7 @@ def shifts(name, blocks, systems, trace, day, start_day, projects, fitted, repor
         if monthly:
             key, first_lead, fit_month = entry.key, entry.lead(int(covered[0])), entry.start.month
         else:
-            values, leads, _ = entry
+            values, leads = entry[:2]
             key, first_lead, fit_month = system, int(round(leads[covered[0]])), month
         moved = {}
         for column, out in (('tmean_degC', shift), ('precipitation_mm', factor)):
@@ -586,7 +607,7 @@ def shifts(name, blocks, systems, trace, day, start_day, projects, fitted, repor
     return interpolate(shift), interpolate(factor), owner
 
 
-def make(day, product_path, extended_path, history_path, fit_path, output, sfs=None):
+def make(day, product_path, extended_path, history_path, fit_path, output, sfs=None, raw=False):
     import pyarrow as pa
     import pyarrow.parquet as pq
     from catchment_history.debias import snow_fraction
@@ -610,8 +631,8 @@ def make(day, product_path, extended_path, history_path, fit_path, output, sfs=N
         if run is not None:
             systems[SFS] = run
             print(f'{SFS}: the run of {run.start:%Y-%m} ({run.key}), to day {run.reach}', flush=True)
-    fitted = load_fit(fit_path)
-    for name in sorted({s for _, weekly, seasonal in FORECASTS.values() for s in (weekly, seasonal)}):
+    fitted = None if raw else load_fit(fit_path)
+    for name in [] if raw else sorted({s for _, weekly, seasonal in FORECASTS.values() for s in (weekly, seasonal)}):
         entry = systems.get(name)
         if isinstance(entry, Monthly):
             if entry.start.month not in fitted.get((entry.key, 'tmean_degC'), (0, 0, set()))[2]:
@@ -699,6 +720,87 @@ def make(day, product_path, extended_path, history_path, fit_path, output, sfs=N
     print(f'Wrote {output} and {blocks_path.name}', flush=True)
 
 
+def ordered(names):
+    """names in natural order (2 before 10), so the control and the first members come first."""
+    return sorted(names, key=lambda name: [int(t) if t.isdigit() else t for t in re.split(r'(\d+)', name)])
+
+
+def members(day, product_path, extended_path, output):
+    """F1 to F5 of day from the systems' own members, joined member by member (see the module's docstring),
+    written to output."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    keys = ['init_time', 'system', 'member', 'lead_day', 'valid_date', 'project_id']
+    product = pq.read_table(product_path, columns=[*keys, *COLUMNS])
+    system = product['system'].to_numpy(zero_copy_only=False).astype(str)
+    member = product['member'].to_numpy(zero_copy_only=False).astype(str)
+    lead = product['lead_day'].to_numpy(zero_copy_only=False).astype(int)
+    projects = sorted(set(product['project_id'].to_numpy(zero_copy_only=False)))
+    systems = extended_systems(extended_path, day, projects, COLUMNS)
+    issued = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+    schema = pa.schema([('forecast', pa.string()), ('system', pa.string()), ('init_time', pa.timestamp('s', tz='UTC')),
+                        ('member', pa.string()), ('source_member', pa.string()), ('lead_day', pa.int16()),
+                        ('valid_date', pa.date32()), ('project_id', pa.string()),
+                        *[(column, pa.float64()) for column in COLUMNS]])
+    tables = []
+    for name, (daily, weekly, seasonal) in FORECASTS.items():
+        if seasonal == SFS:
+            continue
+        rows = system == daily
+        if not rows.any():
+            print(f'{name}: no {daily} in the product', flush=True)
+            continue
+        last_member = min(MEMBER_DAYS, int(lead[rows].max()))
+        numbers = np.arange(last_member + 1, LAST + 1)
+        source = np.full(len(numbers), None, object)
+        for key in (seasonal, weekly):   # the weekly system before the seasonal one where both reach
+            if key in systems:
+                source[numbers <= systems[key][2]] = key
+        used = [key for key in (weekly, seasonal) if (source == key).any()]
+        names = ordered(set(member[rows]))
+        count = len(systems[used[-1]][3]) if used else len(names)
+        traces_ = [f'{k + 1:02d}' for k in range(count)]
+        parts = []
+        for k, trace in enumerate(traces_):
+            take = product.take(np.flatnonzero(rows & (lead <= last_member) & (member == names[k % len(names)])))
+            parts.append(pa.table({
+                'forecast': pa.array([name] * len(take)), 'system': take['system'],
+                'init_time': take['init_time'].cast(pa.timestamp('s', tz='UTC')),
+                'member': pa.array([trace] * len(take)), 'source_member': take['member'].cast(pa.string()),
+                'lead_day': take['lead_day'].cast(pa.int16()), 'valid_date': take['valid_date'],
+                'project_id': take['project_id'], **{column: take[column].cast(pa.float64()) for column in COLUMNS}},
+                schema=schema))
+        for key in used:
+            values, _, _, own = systems[key]
+            order = ordered(own)
+            chosen = [order[k % len(order)] for k in range(count)]
+            index = [own.index(n) for n in chosen]
+            days = numbers[source == key]
+            size = len(days) * len(projects)
+            parts.append(pa.table({
+                'forecast': pa.array([name] * count * size), 'system': pa.array([key] * count * size),
+                'init_time': pa.array([issued] * count * size, pa.timestamp('s', tz='UTC')),
+                'member': pa.array(np.repeat(traces_, size)), 'source_member': pa.array(np.repeat(chosen, size)),
+                'lead_day': pa.array(np.tile(np.repeat(days, len(projects)), count), pa.int16()),
+                'valid_date': pa.array(np.tile(np.repeat(np.datetime64(day) + days - 1, len(projects)), count),
+                                       pa.date32()),
+                'project_id': pa.array(np.tile(np.array(projects, object), count * len(days))),
+                **{column: pa.array(values[column][index][:, days].ravel()) for column in COLUMNS}}, schema=schema))
+        tables.append(pa.concat_tables(parts).sort_by([('member', 'ascending'), ('lead_day', 'ascending'),
+                                                       ('project_id', 'ascending')]))
+        reach = last_member + sum(key is not None for key in source)
+        print(f'{name}: {count} members: {daily} ({len(names)}) to day {last_member}'
+              + ''.join(f', {key} ({len(systems[key][3])}) to day {int(numbers[source == key].max())}' for key in used)
+              + ('' if reach == LAST else f'; nothing after day {reach}'), flush=True)
+    if not tables:
+        raise ValueError(f'No forecast for {day}')
+    output.parent.mkdir(parents=True, exist_ok=True)
+    partial = output.with_suffix('.part')
+    pq.write_table(pa.concat_tables(tables), partial, compression='zstd')
+    partial.replace(output)
+    print(f'Wrote {output}', flush=True)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -716,19 +818,30 @@ def main(argv=None):
     make_parser.add_argument('--extended', type=Path, help='The extended-range table of the day; without it '
                                                            'the years are not shifted')
     make_parser.add_argument('--history', required=True, type=Path, help='Delivered history table (Parquet)')
-    make_parser.add_argument('--fit', required=True, type=Path, nargs='+', help='The fit (CSV), or several')
+    make_parser.add_argument('--fit', type=Path, nargs='+', help='The fit (CSV), or several; not read with --raw')
+    make_parser.add_argument('--raw', action='store_true', help='Shift by the whole anomaly of each block (beta '
+                                                                '1) instead of the fitted beta')
     make_parser.add_argument('--sfs', type=Path, help='Folder of the SFS tables; without it F6 and F7 are not '
                                                       'shifted after the weekly part')
     make_parser.add_argument('--output', required=True, type=Path, help='The table to write (Parquet)')
+    members_parser = commands.add_parser('members', help="F1 to F5 of one day from the systems' own members")
+    members_parser.add_argument('--date', required=True, type=date.fromisoformat, help='The day of issue')
+    members_parser.add_argument('--product', required=True, type=Path, help='The product of the day (Parquet)')
+    members_parser.add_argument('--extended', required=True, type=Path, help='The extended-range table of the day')
+    members_parser.add_argument('--output', required=True, type=Path, help='The table to write (Parquet)')
     args = parser.parse_args(argv)
-    if args.command == 'fit':
+    if args.command == 'members':
+        members(args.date, args.product, args.extended, args.output)
+    elif args.command == 'fit':
         if any(system != SFS for system in args.systems) and args.hindcast is None:
             parser.error('--hindcast is needed for ' + ' '.join(s for s in args.systems if s != SFS))
         if SFS in args.systems and args.sfs is None:
             parser.error('--sfs is needed for sfs')
         fit(args.history, args.hindcast, args.output, tuple(args.systems), args.sfs)
     else:
-        make(args.date, args.product, args.extended, args.history, args.fit, args.output, args.sfs)
+        if not args.raw and not args.fit:
+            parser.error('--fit is needed without --raw')
+        make(args.date, args.product, args.extended, args.history, args.fit, args.output, args.sfs, args.raw)
     return 0
 
 

@@ -142,11 +142,10 @@ def test_sfs_fit_gives_high_beta_for_a_reforecast_that_saw_the_months(tmp_path):
             assert float(row['beta']) > .8 and float(row['skill']) > .6 and float(row['correlation']) > .9
 
 
-def test_make_takes_the_members_then_the_shifted_years(tmp_path):
-    history = history_table(tmp_path / 'history.parquet')
-    day = date(2026, 12, 1)
+def product_table(path, day):
+    """A product of day with two members of aifs to day 22, ifs to 15 and gefs to 16, from lead day -4."""
     rng = np.random.default_rng(2)
-    init = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    init = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
     parts = []
     for system, last in (('aifs', 22), ('ifs', 15), ('gefs', 16)):
         leads = np.arange(-4, last + 1)
@@ -158,20 +157,35 @@ def test_make_takes_the_members_then_the_shifted_years(tmp_path):
                                              pa.date32()),
                       'project_id': np.tile(PROJECTS, 2 * len(leads)),
                       **{column: rng.uniform(0, 5, count) for column in COLUMNS}})
-    pq.write_table(pa.concat_tables([frame(part) for part in parts]), tmp_path / 'product.parquet')
-    extended = []
+    pq.write_table(pa.concat_tables([frame(part) for part in parts]), path)
+
+
+def extended_table(path, day, members, value=lambda system, member: 2.):
+    """An extended table of day: ec46 to day 44, gefs to 34, cfs to 180 and seas5 to 185, with the members of
+    members (system: names) and every column value(system, member)."""
+    init = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+    parts = []
     for system, offset, reach in (('ec46', 2, 44), ('gefs', 1, 34), ('cfs', 4, 180), ('seas5', 30, 185)):
         numbers = np.arange(1, reach + 1)
-        count = 2 * len(numbers) * len(PROJECTS)
-        extended.append({'init_time': pa.array([init - timedelta(days=offset)] * count,
-                                               pa.timestamp('s', tz='UTC')),
-                         'system': [system] * count, 'member': np.repeat(['a', 'b'], count // 2),
-                         'lead_day': pa.array(np.tile(np.repeat(numbers + offset, len(PROJECTS)), 2), pa.int16()),
-                         'valid_date': pa.array(np.tile(np.repeat(np.datetime64(day) + numbers - 1, len(PROJECTS)),
-                                                        2), pa.date32()),
-                         'project_id': np.tile(PROJECTS, 2 * len(numbers)),
-                         **{column: np.full(count, 2.) for column in COLUMNS}})
-    pq.write_table(pa.concat_tables([frame(part) for part in extended]), tmp_path / 'extended.parquet')
+        names = members[system]
+        count = len(names) * len(numbers) * len(PROJECTS)
+        parts.append({'init_time': pa.array([init - timedelta(days=offset)] * count, pa.timestamp('s', tz='UTC')),
+                      'system': [system] * count, 'member': np.repeat(names, count // len(names)),
+                      'lead_day': pa.array(np.tile(np.repeat(numbers + offset, len(PROJECTS)), len(names)),
+                                           pa.int16()),
+                      'valid_date': pa.array(np.tile(np.repeat(np.datetime64(day) + numbers - 1, len(PROJECTS)),
+                                                     len(names)), pa.date32()),
+                      'project_id': np.tile(PROJECTS, len(names) * len(numbers)),
+                      **{column: np.repeat([value(system, name) for name in names], count // len(names))
+                         for column in COLUMNS}})
+    pq.write_table(pa.concat_tables([frame(part) for part in parts]), path)
+
+
+def test_make_takes_the_members_then_the_shifted_years(tmp_path):
+    history = history_table(tmp_path / 'history.parquet')
+    day = date(2026, 12, 1)
+    product_table(tmp_path / 'product.parquet', day)
+    extended_table(tmp_path / 'extended.parquet', day, {system: ['a', 'b'] for system in analog.HINDCASTS})
     with open(tmp_path / 'fit.csv', 'w', newline='') as stream:
         writer = csv.writer(stream)
         writer.writerow(analog.FIT)
@@ -260,6 +274,17 @@ def test_make_takes_the_members_then_the_shifted_years(tmp_path):
                                                               abs=1e-3)
     assert (years['rainfall_mm'] + years['snowfall_mm']).to_numpy() == pytest.approx(years['precipitation_mm'])
 
+    # Raw: beta 1 everywhere without a fit, so the same as with the fit above, whose beta is 1 throughout.
+    raw = tmp_path / 'analog_raw' / '20261201.parquet'
+    assert analog.main(['make', '--raw', '--date', '2026-12-01', '--product', str(tmp_path / 'product.parquet'),
+                        '--extended', str(tmp_path / 'extended.parquet'), '--history',
+                        str(tmp_path / 'history.parquet'), '--sfs', str(sfs), '--output', str(raw)]) == 0
+    assert pq.read_table(raw).to_pandas().equals(table)
+    assert list(csv.DictReader(open(raw.with_name('20261201_blocks.csv')))) == blocks
+    with pytest.raises(SystemExit):
+        analog.main(['make', '--date', '2026-12-01', '--product', str(tmp_path / 'product.parquet'),
+                     '--history', str(tmp_path / 'history.parquet'), '--output', str(raw)])
+
     # An SFS table that lacks a catchment leaves F6 and F7 unshifted after the weekly part, the rest as before.
     broken = tmp_path / 'broken'
     sfs_table(broken / 'forecast' / '202611.parquet', 'beta1', [date(2026, 11, 1)], 12, ['0'],
@@ -287,3 +312,45 @@ def history_value(history, column):
     days = history['date'].to_numpy(zero_copy_only=False).astype('datetime64[D]')
     index = {(p, d): i for i, (p, d) in enumerate(zip(history['project_id'], days))}
     return lambda project, when: np.array([history[column][index[project, d]] for d in when])
+
+
+def test_members_joins_the_systems_member_by_member(tmp_path):
+    day = date(2026, 12, 1)
+    product_table(tmp_path / 'product.parquet', day)
+    names = {'ec46': ['0', '1', '2'], 'seas5': ['0', '1'], 'gefs': ['10', '2', '0', '1'],
+             'cfs': ['2026112600_01', '2026112606_01', '2026112612_01']}
+    code = lambda system, member: 100 * list(names).index(system) + names[system].index(member)
+    extended_table(tmp_path / 'extended.parquet', day, names, code)
+    out = tmp_path / 'members' / '20261201.parquet'
+    assert analog.main(['members', '--date', '2026-12-01', '--product', str(tmp_path / 'product.parquet'),
+                        '--extended', str(tmp_path / 'extended.parquet'), '--output', str(out)]) == 0
+    table = pq.read_table(out).to_pandas()
+    product = pq.read_table(tmp_path / 'product.parquet').to_pandas()
+    assert sorted(table['forecast'].unique()) == ['F1', 'F3', 'F4']
+    # Each member runs from lead day -4 to LAST once per catchment, on the dates of its lead days.
+    for (name, trace), rows in table.groupby(['forecast', 'member']):
+        assert len(rows) == (analog.LAST + 5) * len(PROJECTS)
+        assert sorted(rows['lead_day'].unique()) == list(range(-4, analog.LAST + 1))
+        assert (pd_date(rows['valid_date']) == np.datetime64('2026-12-01') + rows['lead_day'].to_numpy() - 1).all()
+    # F1 and F3: as many members as SEAS5 (2), EC46's third left out; F4: as many as CFSv2 (3), GEFS cycled.
+    expect = {('F1', '01'): ('aifs', 'c00', 22, '0', '0'), ('F1', '02'): ('aifs', 'p01', 22, '1', '1'),
+              ('F3', '02'): ('ifs', 'p01', 15, '1', '1'),
+              ('F4', '01'): ('gefs', 'c00', 16, '0', '2026112600_01'),
+              ('F4', '03'): ('gefs', 'c00', 16, '2', '2026112612_01')}
+    assert sorted(table[table['forecast'] == 'F1']['member'].unique()) == ['01', '02']
+    assert sorted(table[table['forecast'] == 'F4']['member'].unique()) == ['01', '02', '03']
+    for (name, trace), (daily, source, last, weekly, seasonal) in expect.items():
+        rows = table[(table['forecast'] == name) & (table['member'] == trace)].sort_values(['lead_day', 'project_id'])
+        first = rows[rows['lead_day'] <= last]
+        assert set(first['system']) == {daily} and set(first['source_member']) == {source}
+        own = product[(product['system'] == daily) & (product['member'] == source)].sort_values(
+            ['lead_day', 'project_id'])
+        for column in COLUMNS:
+            assert first[column].to_numpy() == pytest.approx(own[column].to_numpy())
+        later = {'F1': ('ec46', 44, 'seas5'), 'F3': ('ec46', 44, 'seas5'), 'F4': ('gefs', 34, 'cfs')}[name]
+        middle = rows[(rows['lead_day'] > last) & (rows['lead_day'] <= later[1])]
+        end = rows[rows['lead_day'] > later[1]]
+        assert set(middle['system']) == {later[0]} and set(middle['source_member']) == {weekly}
+        assert set(end['system']) == {later[2]} and set(end['source_member']) == {seasonal}
+        for column in COLUMNS:
+            assert (middle[column] == code(later[0], weekly)).all() and (end[column] == code(later[2], seasonal)).all()

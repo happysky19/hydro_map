@@ -21,7 +21,7 @@ member and catchment, and nothing depends on how many members a system has.
 | `seas5` | Download SEAS5 starts from the Copernicus Climate Data Store |
 | `sfs` | Monthly means per catchment of NOAA's SFS Beta runs and their reforecasts from its open archive on AWS |
 | `extended` | The extended-range and seasonal table of a day from the latest run of each system |
-| `analog` | Forecasts F1 to F7 of a day to day 180: a daily system's members, then the history's years shifted by the extended-range and seasonal systems, with the shrinkage fitted on their hindcasts |
+| `analog` | Forecasts F1 to F7 of a day to day 180: a daily system's members, then the history's years shifted by the extended-range and seasonal systems, with the shrinkage fitted on their hindcasts, or with `--raw` none; `analog members` gives F1 to F5 from the systems' own members alone |
 
 ## Aggregate a hindcast archive
 
@@ -348,6 +348,27 @@ fetches each new run with its reforecast, the next month's as soon as it is
 out, and refits `sfs_fit.csv` when a reforecast is newer than it. A failure
 with SFS leaves F6 and F7 unshifted after the weekly part and the other
 forecasts as they are. Reading the Zarr chunks needs `numcodecs`.
+
+## Raw F1 to F7
+
+`analog make --raw` shifts the years by the whole anomaly of each block (beta
+1) instead of the fitted beta, so their mean over a block follows the system's
+own; the mapping, the trend and the smoothing between blocks stay as they are.
+`daily_ops.sh` writes them to `OPS/analog_raw`, beside `OPS/analog`, and
+`analog.sbatch` with `RAW=yes` makes them for past days.
+
+## F1 to F5 from the members
+
+`analog members` takes no history years: each member is a daily system's
+member, then an extended-range one, then a seasonal one, joined member by
+member (member k of each system in natural order, the control first). A
+forecast has as many members as its seasonal system (SEAS5 51, CFSv2 the
+members of its lagged runs); a system with fewer is cycled and the rest of one
+with more is left out. The members are only mapped onto the history, as in the
+product and the extended table, so a member's weather jumps where it changes
+system. F6 and F7 are not made, as SFS has monthly means only. `daily_ops.sh`
+writes them to `OPS/members`, and `analog.sbatch` with `MEMBERS=yes` makes them
+for past days.
 
 ## Download IFS ENS from TIGGE
 

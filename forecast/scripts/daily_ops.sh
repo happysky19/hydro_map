@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # The daily run: the history table to six days before today, the forecast product of today's 00 UTC runs, then the
 # extended-range and seasonal table of today (daily_extended.sbatch), when the hindcast has its mappings, and the
-# forecasts F1 to F7 to day 180 (catchment_forecast.analog), when the analog fit is there. The history update and
-# the run of each system (fetched, aggregated and mapped: daily_product.sbatch and daily_extended.sbatch with ONLY)
-# go side by side, each in its own process with its own log, printed here once it ends; the product, the table
-# and the forecasts are then made from the tables already there (FETCH=no), so the slowest source alone sets the
-# time and no download is tried twice.
+# forecasts F1 to F7 to day 180 (catchment_forecast.analog), when the analog fit is there, their raw version
+# (shifted by the whole anomaly, with no fit) and F1 to F5 from the systems' own members alone. The history update
+# and the run of each system (fetched, aggregated and mapped: daily_product.sbatch and daily_extended.sbatch with
+# ONLY) go side by side, each in its own process with its own log, printed here once it ends; the product, the
+# table and the forecasts are then made from the tables already there (FETCH=no), so the slowest source alone sets
+# the time and no download is tried twice.
 #
 #   sbatch [-A ACCOUNT -p PARTITION] forecast/scripts/daily_ops.sh CONFIG
 #
@@ -22,7 +23,8 @@
 #   GEFS_MEMBERS, GEFS_HOURS, GEFS_SOURCE, IFS_MEMBERS, IFS_SOURCE, CFS_DAYS   optional, see daily_product.sbatch
 #                     and daily_extended.sbatch
 #   ANALOG_FIT        optional, the fit of analog fit (default HINDCAST/analog_fit.csv); the forecasts go to
-#                     OPS/analog/YYYYMMDD.parquet
+#                     OPS/analog/YYYYMMDD.parquet, the raw ones (analog make --raw) to OPS/analog_raw and F1 to F5
+#                     from the systems' own members (analog members) to OPS/members
 #   SFS_DIR           optional, the SFS tables (default OPS/sfs); once it has reforecasts (sfs.sbatch), F6 and F7
 #                     are shifted by SFS with sfs_fit.csv beside ANALOG_FIT, and after the forecasts each run
 #                     fetches the SFS runs and reforecasts out by then and refits sfs_fit.csv when one is new
@@ -153,6 +155,17 @@ if [[ -f $fit && -f $product ]]; then
         --product "$product" --extended "$OPS/extended/${today//-/}.parquet" --history "$HISTORY" \
         --fit "${fits[@]}" ${extra[@]+"${extra[@]}"} --output "$OPS/analog/${today//-/}.parquet" \
         || echo "forecasts F1 to F7: not made"
+fi
+if [[ -f $product ]]; then
+    stamp "raw forecasts F1 to F7 of ${today}"
+    PYTHONPATH=$REPO/forecast/src:$REPO/history/src "$PYTHON" -m catchment_forecast.analog make --raw --date "$today" \
+        --product "$product" --extended "$OPS/extended/${today//-/}.parquet" --history "$HISTORY" \
+        ${extra[@]+"${extra[@]}"} --output "$OPS/analog_raw/${today//-/}.parquet" \
+        || echo "raw forecasts F1 to F7: not made"
+    stamp "forecasts F1 to F5 from the members of ${today}"
+    PYTHONPATH=$REPO/forecast/src:$REPO/history/src "$PYTHON" -m catchment_forecast.analog members --date "$today" \
+        --product "$product" --extended "$OPS/extended/${today//-/}.parquet" \
+        --output "$OPS/members/${today//-/}.parquet" || echo "forecasts F1 to F5 from the members: not made"
 fi
 # After the forecasts, so that a download does not hold them up: the SFS runs and reforecasts out by today (the
 # next month's as soon as it is out, before it is used), and the SFS fit again when a reforecast is newer.
